@@ -370,8 +370,8 @@ async fn fetch_and_display<T: Tunnel>(
                 println!("    {} {}", indicator, item.label);
             }
         } else {
-            // Check for base64-encoded binary content.
-            if response.header("Transfer") == Some("base64") {
+            // Check for base64-encoded binary content (§7.3).
+            if response.header("Encoding") == Some("base64") {
                 println!("    (binary content, {} bytes encoded)", body.len());
             } else {
                 // Plain text — indent each line for readability.
@@ -399,7 +399,8 @@ async fn subscribe_and_stream<T: Tunnel>(
     topic: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut sub = Frame::with_args("SUBSCRIBE", vec![topic.to_string()]);
-    sub.set_header("Lane", "0");
+    sub.set_header("Lane", "1");
+    sub.set_header("Txn", "sub-1");
     tunnel.send_frame(&sub).await?;
 
     let ack = tunnel
@@ -407,7 +408,7 @@ async fn subscribe_and_stream<T: Tunnel>(
         .await?
         .ok_or("tunnel closed during SUBSCRIBE")?;
 
-    if !ack.verb.starts_with("201") && !ack.verb.starts_with("200") {
+    if !ack.verb.starts_with("200") && !ack.verb.starts_with("201") {
         println!(
             "  \u{2717} Subscribe failed: {} {}",
             ack.verb,
@@ -415,6 +416,12 @@ async fn subscribe_and_stream<T: Tunnel>(
         );
         return Ok(());
     }
+
+    // Grant initial credit on lane 1 so the burrow can deliver events (§8.2).
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", "1");
+    credit.set_header("Credit", "+64");
+    tunnel.send_frame(&credit).await?;
 
     println!();
     println!(
@@ -424,6 +431,7 @@ async fn subscribe_and_stream<T: Tunnel>(
     println!();
 
     // Stream events until tunnel closes or error.
+    let mut received_on_lane: u32 = 0;
     loop {
         let frame = match tunnel.recv_frame().await? {
             Some(f) => f,
@@ -433,11 +441,33 @@ async fn subscribe_and_stream<T: Tunnel>(
             }
         };
 
-        if frame.verb == "EVENT" || frame.verb == "210" {
-            let seq = frame.header("Seq").unwrap_or("?");
+        if frame.verb == "PING" {
+            let mut pong = Frame::new("200 PONG");
+            pong.set_header("Lane", "0");
+            tunnel.send_frame(&pong).await?;
+        } else if frame.verb == "EVENT" || frame.verb == "210" {
+            let event_seq = frame
+                .header("Event-Seq")
+                .or_else(|| frame.header("Seq"))
+                .unwrap_or("?");
             let ts = frame.header("Timestamp").unwrap_or("");
             let body = frame.body.as_deref().unwrap_or("");
-            println!("  [{}] {} {}", seq, ts, body.trim());
+            println!("  [{}] {} {}", event_seq, ts, body.trim());
+
+            if let Some(lane_seq) = frame.header("Seq") {
+                let mut ack_frame = Frame::new("ACK");
+                ack_frame.set_header("Lane", "1");
+                ack_frame.set_header("ACK", lane_seq);
+                tunnel.send_frame(&ack_frame).await?;
+            }
+            received_on_lane += 1;
+            if received_on_lane >= 32 {
+                let mut more = Frame::new("CREDIT");
+                more.set_header("Lane", "1");
+                more.set_header("Credit", "+32");
+                tunnel.send_frame(&more).await?;
+                received_on_lane = 0;
+            }
         } else {
             debug!(verb = %frame.verb, "non-event frame during subscribe");
         }
@@ -484,8 +514,9 @@ async fn cmd_sub(
     info!(remote = %short_id(&server_id), "connected");
 
     let mut sub = Frame::with_args("SUBSCRIBE", vec![topic.to_string()]);
-    sub.set_header("Lane", "0");
-    if let Some(seq) = since {
+    sub.set_header("Lane", "1");
+    sub.set_header("Txn", "sub-1");
+    if let Some(seq) = since.filter(|&s| s > 0) {
         sub.set_header("Since", seq.to_string());
     }
     tunnel.send_frame(&sub).await?;
@@ -495,10 +526,15 @@ async fn cmd_sub(
         .await?
         .ok_or("tunnel closed during SUBSCRIBE")?;
 
-    if !ack.verb.starts_with("201") && !ack.verb.starts_with("200") {
+    if !ack.verb.starts_with("200") && !ack.verb.starts_with("201") {
         eprintln!("error: {} {}", ack.verb, ack.args.join(" "));
         std::process::exit(1);
     }
+
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", "1");
+    credit.set_header("Credit", "+64");
+    tunnel.send_frame(&credit).await?;
 
     eprintln!("subscribed to {} \u{2014} streaming events", topic);
 

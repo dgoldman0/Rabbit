@@ -34,7 +34,7 @@ use crate::security::identity::{parse_burrow_id, Identity};
 pub enum HandshakeState {
     /// Waiting for the client's HELLO frame.
     AwaitingHello,
-    /// HELLO received, a nonce challenge was sent, waiting for AUTH.
+    /// Challenge sent, waiting for AUTH.
     ChallengeSent {
         /// The nonce bytes that were sent.
         nonce: Vec<u8>,
@@ -42,6 +42,8 @@ pub enum HandshakeState {
         peer_id: String,
         /// The peer's raw public key bytes.
         peer_pubkey: [u8; 32],
+        /// Negotiated session capabilities.
+        agreed_caps: String,
     },
     /// Authentication completed.
     Authenticated {
@@ -51,11 +53,13 @@ pub enum HandshakeState {
         peer_id: String,
         /// The peer's raw public key bytes (preserved for TOFU).
         peer_pubkey: [u8; 32],
+        /// Negotiated session capabilities.
+        agreed_caps: String,
     },
-    /// Anonymous session (no auth required).
+    /// Anonymous session (unauthenticated; omits Session-Token per `SPECS.md` §5.1 / §9.6).
     Anonymous {
-        /// Session token for the anonymous session.
-        session_token: String,
+        /// Negotiated session capabilities.
+        agreed_caps: String,
     },
 }
 
@@ -106,26 +110,24 @@ impl Authenticator {
             )));
         }
 
-        // Check protocol version
-        if let Some(version) = hello.args.first() {
-            if version != "RABBIT/1.0" {
-                return Err(ProtocolError::BadHello(format!(
-                    "unsupported protocol version: {}",
-                    version
-                )));
-            }
+        // Check exact protocol version (`HELLO RABBIT/1.0`)
+        if hello.args.as_slice() != ["RABBIT/1.0"] {
+            return Err(ProtocolError::BadHello(format!(
+                "unsupported protocol version: {:?}",
+                hello.args
+            )));
         }
 
+        let agreed_caps = negotiate_caps(hello.header("Caps"));
+
         if !self.require_auth {
-            // Anonymous path: skip challenge
-            let token = generate_session_token();
+            // Anonymous path: omit Session-Token and Server-Proof (§5.1, §9.6).
             let mut response = Frame::new("200 HELLO");
             response.set_header("Burrow-ID", "anonymous");
-            response.set_header("Session-Token", &token);
-            response.set_header("Caps", "lanes,async");
-            self.state = HandshakeState::Anonymous {
-                session_token: token,
-            };
+            if !agreed_caps.is_empty() {
+                response.set_header("Caps", &agreed_caps);
+            }
+            self.state = HandshakeState::Anonymous { agreed_caps };
             return Ok(response);
         }
 
@@ -149,6 +151,7 @@ impl Authenticator {
             nonce,
             peer_id,
             peer_pubkey,
+            agreed_caps,
         };
 
         Ok(challenge)
@@ -160,12 +163,18 @@ impl Authenticator {
     /// transitions to `Authenticated` and returns `200 HELLO`.
     pub fn handle_auth(&mut self, auth_frame: &Frame) -> Result<Frame, ProtocolError> {
         // Extract challenge state
-        let (nonce, peer_id, peer_pubkey) = match &self.state {
+        let (nonce, peer_id, peer_pubkey, agreed_caps) = match &self.state {
             HandshakeState::ChallengeSent {
                 nonce,
                 peer_id,
                 peer_pubkey,
-            } => (nonce.clone(), peer_id.clone(), *peer_pubkey),
+                agreed_caps,
+            } => (
+                nonce.clone(),
+                peer_id.clone(),
+                *peer_pubkey,
+                agreed_caps.clone(),
+            ),
             _ => {
                 return Err(ProtocolError::BadHello(
                     "AUTH received but no challenge was sent".into(),
@@ -202,12 +211,15 @@ impl Authenticator {
         let mut response = Frame::new("200 HELLO");
         response.set_header("Burrow-ID", self.identity.burrow_id());
         response.set_header("Session-Token", &token);
-        response.set_header("Caps", "lanes,async");
+        if !agreed_caps.is_empty() {
+            response.set_header("Caps", &agreed_caps);
+        }
 
         self.state = HandshakeState::Authenticated {
             session_token: token,
             peer_id,
             peer_pubkey,
+            agreed_caps,
         };
 
         Ok(response)
@@ -221,11 +233,19 @@ impl Authenticator {
         )
     }
 
-    /// Return the session token, if the handshake has completed.
+    /// Return the session token for authenticated sessions (`None` for anonymous).
     pub fn session_token(&self) -> Option<&str> {
         match &self.state {
             HandshakeState::Authenticated { session_token, .. } => Some(session_token),
-            HandshakeState::Anonymous { session_token } => Some(session_token),
+            _ => None,
+        }
+    }
+
+    /// Return the negotiated capabilities string, if established.
+    pub fn agreed_caps(&self) -> Option<&str> {
+        match &self.state {
+            HandshakeState::Authenticated { agreed_caps, .. }
+            | HandshakeState::Anonymous { agreed_caps } => Some(agreed_caps),
             _ => None,
         }
     }
@@ -250,6 +270,32 @@ impl Authenticator {
 }
 
 // ── Client-side helpers ────────────────────────────────────────
+
+/// Negotiate session capabilities per `SPECS.md` §5.1.3.
+///
+/// Parses comma-separated ASCII tokens, ignores unrecognized tokens for
+/// forward compatibility, intersects with local core capabilities
+/// (`lanes`, `async`), and emits canonical order (`lanes,async`).
+pub fn negotiate_caps(peer_caps: Option<&str>) -> String {
+    let Some(raw) = peer_caps else {
+        return String::new();
+    };
+    let mut has_lanes = false;
+    let mut has_async = false;
+    for token in raw.split(',') {
+        match token.trim() {
+            "lanes" => has_lanes = true,
+            "async" => has_async = true,
+            _ => {} // ignore unknown tokens for forward compatibility
+        }
+    }
+    match (has_lanes, has_async) {
+        (true, true) => "lanes,async".to_string(),
+        (true, false) => "lanes".to_string(),
+        (false, true) => "async".to_string(),
+        (false, false) => String::new(),
+    }
+}
 
 /// Build a client HELLO frame.
 pub fn build_hello(identity: &Identity) -> Frame {
@@ -329,9 +375,20 @@ mod tests {
 
         assert_eq!(response.verb, "200");
         assert_eq!(response.header("Burrow-ID"), Some("anonymous"));
-        assert!(response.header("Session-Token").is_some());
+        assert_eq!(response.header("Session-Token"), None);
+        assert_eq!(response.header("Caps"), Some("lanes,async"));
         assert!(auth.is_authenticated());
         assert_eq!(auth.peer_id(), Some("anonymous"));
+    }
+
+    #[test]
+    fn caps_negotiation_ignores_unknown_and_canonicalizes_order() {
+        assert_eq!(negotiate_caps(Some("lanes,async")), "lanes,async");
+        assert_eq!(negotiate_caps(Some("async,lanes")), "lanes,async");
+        assert_eq!(negotiate_caps(Some("lanes,future-pq,async")), "lanes,async");
+        assert_eq!(negotiate_caps(Some("lanes,unknown")), "lanes");
+        assert_eq!(negotiate_caps(Some("unknown-only")), "");
+        assert_eq!(negotiate_caps(None), "");
     }
 
     #[test]

@@ -169,9 +169,10 @@ async fn describe_text_selector() {
     assert_eq!(resp.verb, "200");
     assert_eq!(resp.header("View"), Some("text/plain"));
     assert_eq!(resp.header("Type"), Some("text"));
-    // Length should match the text body size.
-    let length: usize = resp.header("Length").unwrap().parse().unwrap();
+    // Content-Length carries the metadata byte size while Length is omitted on bodyless META.
+    let length: usize = resp.header("Content-Length").unwrap().parse().unwrap();
     assert_eq!(length, "Welcome to the Rabbit protocol engine.".len());
+    assert!(resp.header("Length").is_none());
     // No body in DESCRIBE.
     assert!(resp.body.is_none());
 
@@ -196,7 +197,8 @@ async fn describe_menu_selector() {
     assert_eq!(resp.verb, "200");
     assert_eq!(resp.header("View"), Some("text/rabbitmap"));
     assert_eq!(resp.header("Type"), Some("menu"));
-    assert!(resp.header("Length").is_some());
+    assert!(resp.header("Content-Length").is_some());
+    assert!(resp.header("Length").is_none());
 
     client.close().await.unwrap();
     let _ = h.await;
@@ -231,7 +233,7 @@ async fn describe_event_topic() {
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/chat".into()]);
     sub.set_header("Lane", "1");
     alice.send_frame(&sub).await.unwrap();
-    let _ = alice.recv_frame().await.unwrap().unwrap(); // 201 SUBSCRIBED
+    let _ = alice.recv_frame().await.unwrap().unwrap(); // 200 SUBSCRIBED
 
     // Now describe the topic.
     let describe = Frame::with_args("DESCRIBE", vec!["/q/chat".into()]);

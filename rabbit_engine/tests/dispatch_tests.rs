@@ -90,7 +90,7 @@ async fn dispatch_unknown_verb() {
 
     let req = Frame::new("FROBNICATE");
     let result = d.dispatch(&req, "test-peer").await;
-    assert_eq!(result.response.verb, "400");
+    assert_eq!(result.response.verb, "501");
 }
 
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn dispatch_subscribe_and_publish() {
     sub.set_header("Lane", "5");
     sub.set_header("Txn", "T-10");
     let result = d.dispatch(&sub, "alice").await;
-    assert_eq!(result.response.verb, "201");
+    assert_eq!(result.response.verb, "200");
     assert_eq!(result.response.args, vec!["SUBSCRIBED"]);
     assert_eq!(result.response.header("Lane"), Some("5"));
     assert_eq!(result.response.header("Txn"), Some("T-10"));
@@ -151,11 +151,11 @@ async fn dispatch_subscribe_with_replay() {
     sub2.set_header("Lane", "5");
     sub2.set_header("Since", "1");
     let result = d.dispatch(&sub2, "latecomer").await;
-    assert_eq!(result.response.verb, "201");
-    // Should get events 2 and 3 as replay
+    assert_eq!(result.response.verb, "200");
+    // Should get events 2 and 3 as replay (tagged with Event-Seq; LaneManager assigns Seq)
     assert_eq!(result.extras.len(), 2);
-    assert_eq!(result.extras[0].header("Seq"), Some("2"));
-    assert_eq!(result.extras[1].header("Seq"), Some("3"));
+    assert_eq!(result.extras[0].header("Event-Seq"), Some("2"));
+    assert_eq!(result.extras[1].header("Event-Seq"), Some("3"));
 }
 
 #[tokio::test]

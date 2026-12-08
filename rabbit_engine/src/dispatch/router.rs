@@ -1,9 +1,16 @@
-//! Frame dispatcher — routes incoming frames by verb to handlers.
+//! Frame dispatcher — routes incoming frames by verb to handlers (`SPECS.md` §4.3–§4.4).
 //!
 //! The [`Dispatcher`] holds references to all subsystems (content
-//! store, event engine, authenticator state) and produces a response
-//! frame for every incoming frame.  Unknown verbs yield `400 BAD
-//! REQUEST`.
+//! store, event engine, peer table, capabilities, continuity, search
+//! index) and produces a [`DispatchResult`] for every incoming frame.
+//!
+//! v0.3.0 alignments:
+//! - All error frames echo `Lane` and `Txn` from the triggering request.
+//! - `SUBSCRIBE` requires a nonzero `u16` application lane and returns
+//!   `200 SUBSCRIBED` (replay frames carry `Event-Seq`, paced by lane credit).
+//! - `PING` requires `Lane: 0` (when present) and returns `200 PONG` with `Lane: 0`.
+//! - `ACK` and `CREDIT` are one-way control frames (`send_response = false`).
+//! - Unrecognized verbs return `501 NOT IMPLEMENTED`.
 
 use std::sync::Mutex;
 
@@ -14,24 +21,24 @@ use crate::events::continuity::ContinuityStore;
 use crate::events::engine::{EventEngine, QoS};
 use crate::events::handler as event_handler;
 use crate::protocol::error::ProtocolError;
-use crate::protocol::frame::Frame;
+use crate::protocol::frame::{
+    parse_canonical_nonzero_u16, parse_canonical_nonzero_u64, Frame,
+};
 use crate::security::permissions::{Capability, CapabilityManager};
 use crate::warren::discovery;
 use crate::warren::peers::PeerTable;
 
 /// Result of dispatching a frame.
-///
-/// Most verbs produce a single response.  `SUBSCRIBE` may produce an
-/// initial response *and* replay frames (in `extras`).  `PUBLISH`
-/// produces a response for the publisher and targeted broadcast
-/// frames (in `broadcast`) that should be fanned out to subscriber
-/// tunnels via the session manager.
 #[derive(Debug)]
 pub struct DispatchResult {
     /// The primary response frame.
     pub response: Frame,
+    /// Whether `response` should be transmitted to the peer (`false` for
+    /// one-way control frames such as `ACK` and `CREDIT`).
+    pub send_response: bool,
     /// Additional frames to send to the *same* tunnel after the
-    /// response (e.g. replayed events after SUBSCRIBE).
+    /// response (e.g. replayed `EVENT` frames after `SUBSCRIBE`, routed
+    /// through the tunnel's credit-paced `LaneManager`).
     pub extras: Vec<Frame>,
     /// Targeted broadcast frames: `(peer_id, frame)` pairs to be
     /// fanned out to other tunnels via the session manager.
@@ -43,6 +50,17 @@ impl DispatchResult {
     pub fn single(response: Frame) -> Self {
         Self {
             response,
+            send_response: true,
+            extras: Vec::new(),
+            broadcast: Vec::new(),
+        }
+    }
+
+    /// Create a silent result for one-way control frames (`ACK`, `CREDIT`).
+    pub fn silent() -> Self {
+        Self {
+            response: Frame::new("204 DONE"),
+            send_response: false,
             extras: Vec::new(),
             broadcast: Vec::new(),
         }
@@ -52,6 +70,7 @@ impl DispatchResult {
     pub fn with_extras(response: Frame, extras: Vec<Frame>) -> Self {
         Self {
             response,
+            send_response: true,
             extras,
             broadcast: Vec::new(),
         }
@@ -61,6 +80,7 @@ impl DispatchResult {
     pub fn with_broadcast(response: Frame, broadcast: Vec<(String, Frame)>) -> Self {
         Self {
             response,
+            send_response: true,
             extras: Vec::new(),
             broadcast,
         }
@@ -68,10 +88,6 @@ impl DispatchResult {
 }
 
 /// Routes incoming frames to the appropriate handler.
-///
-/// The dispatcher does **not** own a tunnel — it operates purely on
-/// frames.  The caller is responsible for reading frames from a
-/// tunnel, passing them here, and writing the response back.
 pub struct Dispatcher<'a> {
     /// Content store for LIST and FETCH.
     content: &'a ContentStore,
@@ -125,9 +141,6 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Check whether a peer has a specific capability.
-    ///
-    /// If no capability manager is attached, all operations are
-    /// permitted (backward-compatible).
     fn check_cap(&self, peer_id: &str, cap: Capability) -> bool {
         match &self.capabilities {
             Some(mgr) => mgr
@@ -139,17 +152,18 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Dispatch a single incoming frame and return the response(s).
-    ///
-    /// The `peer_id` identifies the sender (used for subscriber
-    /// tracking in the event engine).
     pub async fn dispatch(&self, frame: &Frame, peer_id: &str) -> DispatchResult {
+        let req_lane = frame.header("Lane");
+        let req_txn = frame.header("Txn");
+
         match frame.verb.as_str() {
             // ── Content ────────────────────────────────────────
             "LIST" => {
                 let required = Capability::List;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
                 let selector = frame.args.first().map(|s| s.as_str()).unwrap_or("/");
@@ -166,7 +180,8 @@ impl<'a> Dispatcher<'a> {
                 let required = Capability::Fetch;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
                 let selector = frame.args.first().map(|s| s.as_str()).unwrap_or("/");
@@ -185,40 +200,73 @@ impl<'a> Dispatcher<'a> {
                 let required = Capability::Subscribe;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
-                let topic = frame.args.first().map(|s| s.as_str()).unwrap_or("");
-                let since_seq = frame.header("Since").and_then(|s| s.parse::<u64>().ok());
-                let lane = frame.header("Lane").unwrap_or("0").to_string();
-                let txn = frame.header("Txn").unwrap_or("").to_string();
+                let topic = match frame.args.first() {
+                    Some(t) if !t.is_empty() => t.as_str(),
+                    _ => {
+                        return DispatchResult::single(
+                            ProtocolError::BadRequest("SUBSCRIBE requires topic selector".into())
+                                .to_frame_correlated(req_lane, req_txn),
+                        );
+                    }
+                };
+                // §4.3 / §8.1: SUBSCRIBE requires a nonzero u16 application lane (1..=65535).
+                let lane_id = match req_lane {
+                    Some(l) => match parse_canonical_nonzero_u16(l) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            return DispatchResult::single(e.to_frame_correlated(req_lane, req_txn));
+                        }
+                    },
+                    None => {
+                        return DispatchResult::single(
+                            ProtocolError::BadRequest(
+                                "SUBSCRIBE requires nonzero application Lane".into(),
+                            )
+                            .to_frame_correlated(req_lane, req_txn),
+                        );
+                    }
+                };
+                // §4.2 / §8.1: optional Since is a canonical nonzero u64 Event-Seq cursor.
+                let since_seq = match frame.header("Since") {
+                    Some(s) => match parse_canonical_nonzero_u64(s) {
+                        Ok(val) => Some(val),
+                        Err(e) => {
+                            return DispatchResult::single(e.to_frame_correlated(req_lane, req_txn));
+                        }
+                    },
+                    None => None,
+                };
+                let lane_str = lane_id.to_string();
                 let qos = frame
                     .header("QoS")
                     .map(QoS::from_header)
                     .unwrap_or(QoS::Event);
-                let result = self
+                let replay = self
                     .events
-                    .subscribe_with_qos(topic, peer_id, &lane, since_seq, qos);
-                let mut response = Frame::new("201 SUBSCRIBED");
-                if !lane.is_empty() {
-                    response.set_header("Lane", &lane);
+                    .subscribe_with_qos(topic, peer_id, &lane_str, since_seq, qos);
+                let mut response = Frame::new("200 SUBSCRIBED");
+                response.set_header("Lane", &lane_str);
+                if let Some(txn) = req_txn {
+                    if !txn.is_empty() {
+                        response.set_header("Txn", txn);
+                    }
                 }
-                if !txn.is_empty() {
-                    response.set_header("Txn", &txn);
-                }
-                DispatchResult::with_extras(response, result)
+                DispatchResult::with_extras(response, replay)
             }
             "PUBLISH" => {
                 let required = Capability::Publish;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
                 let topic = frame.args.first().map(|s| s.as_str()).unwrap_or("");
                 let body = frame.body.as_deref().unwrap_or("");
-                let lane = frame.header("Lane").unwrap_or("0").to_string();
-                let txn = frame.header("Txn").unwrap_or("").to_string();
                 let (broadcast, event) = event_handler::handle_publish(self.events, topic, body);
 
                 // Persist to continuity store if available.
@@ -229,34 +277,35 @@ impl<'a> Dispatcher<'a> {
                 }
 
                 let mut response = Frame::new("204 DONE");
-                if !lane.is_empty() {
-                    response.set_header("Lane", &lane);
-                }
-                if !txn.is_empty() {
-                    response.set_header("Txn", &txn);
+                response.set_header("Lane", req_lane.unwrap_or("0"));
+                if let Some(txn) = req_txn {
+                    if !txn.is_empty() {
+                        response.set_header("Txn", txn);
+                    }
                 }
                 DispatchResult::with_broadcast(response, broadcast)
             }
 
             // ── Keepalive ──────────────────────────────────────
             "PING" => {
-                let mut pong = Frame::new("200 PONG");
-                if let Some(lane) = frame.header("Lane") {
-                    pong.set_header("Lane", lane);
+                if let Some(lane) = req_lane {
+                    if lane != "0" {
+                        return DispatchResult::single(
+                            ProtocolError::BadRequest("PING requires Lane: 0".into())
+                                .to_frame_correlated(Some(lane), req_txn),
+                        );
+                    }
                 }
+                let mut pong = Frame::new("200 PONG");
+                pong.set_header("Lane", "0");
                 DispatchResult::single(pong)
             }
 
-            // ── Flow control ───────────────────────────────────
+            // ── One-way flow control ───────────────────────────
             "ACK" | "CREDIT" => {
-                // ACK and CREDIT are handled at the lane-manager
-                // level, not here.  Return a no-op acknowledgement
-                // so the caller knows dispatch succeeded.
-                let mut ack_resp = Frame::new("200 OK");
-                if let Some(lane) = frame.header("Lane") {
-                    ack_resp.set_header("Lane", lane);
-                }
-                DispatchResult::single(ack_resp)
+                // §6 rules 4 & 6: ACK and CREDIT are one-way control frames
+                // handled at the tunnel's LaneManager with zero reply frame.
+                DispatchResult::silent()
             }
 
             // ── Metadata ────────────────────────────────────────
@@ -276,10 +325,12 @@ impl<'a> Dispatcher<'a> {
                         DispatchResult::single(response)
                     }
                     None => {
-                        // No index built — return empty menu.
                         let mut response = Frame::new("200 MENU");
-                        if let Some(lane) = frame.header("Lane") {
-                            response.set_header("Lane", lane);
+                        response.set_header("Lane", req_lane.unwrap_or("0"));
+                        if let Some(txn) = req_txn {
+                            if !txn.is_empty() {
+                                response.set_header("Txn", txn);
+                            }
                         }
                         response.set_header("View", "text/rabbitmap");
                         response.set_body(".\r\n");
@@ -290,12 +341,11 @@ impl<'a> Dispatcher<'a> {
 
             // ── Delegation ──────────────────────────────────────
             "DELEGATE" => {
-                // DELEGATE <capability> <target_burrow_id>
-                // Requires ManageBurrows capability.
                 let required = Capability::ManageBurrows;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
 
@@ -306,7 +356,7 @@ impl<'a> Dispatcher<'a> {
                             ProtocolError::BadRequest(
                                 "DELEGATE requires <capability> argument".into(),
                             )
-                            .into(),
+                            .to_frame_correlated(req_lane, req_txn),
                         );
                     }
                 };
@@ -315,7 +365,7 @@ impl<'a> Dispatcher<'a> {
                     None => {
                         return DispatchResult::single(
                             ProtocolError::BadRequest("DELEGATE requires <target> argument".into())
-                                .into(),
+                                .to_frame_correlated(req_lane, req_txn),
                         );
                     }
                 };
@@ -324,7 +374,7 @@ impl<'a> Dispatcher<'a> {
                     None => {
                         return DispatchResult::single(
                             ProtocolError::BadRequest(format!("unknown capability: {cap_label}"))
-                                .into(),
+                                .to_frame_correlated(req_lane, req_txn),
                         );
                     }
                 };
@@ -333,7 +383,6 @@ impl<'a> Dispatcher<'a> {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(3600);
 
-                // Grant the capability to the target.
                 if let Some(mgr) = self.capabilities {
                     mgr.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -344,15 +393,13 @@ impl<'a> Dispatcher<'a> {
                 response.set_header("Capability", cap_label);
                 response.set_header("Target", &target);
                 response.set_header("TTL", ttl.to_string());
-                if let Some(lane) = frame.header("Lane") {
+                if let Some(lane) = req_lane {
                     response.set_header("Lane", lane);
                 }
-                if let Some(txn) = frame.header("Txn") {
+                if let Some(txn) = req_txn {
                     response.set_header("Txn", txn);
                 }
 
-                // If the target is a connected peer, forward the
-                // grant as a DELEGATE-GRANT frame via broadcast.
                 let mut grant_frame =
                     Frame::with_args("DELEGATE-GRANT", vec![cap_label.to_string()]);
                 grant_frame.set_header("TTL", ttl.to_string());
@@ -364,13 +411,11 @@ impl<'a> Dispatcher<'a> {
 
             // ── Peer advertisement ─────────────────────────────
             "OFFER" => {
-                // OFFER body: tab-separated peer lines
-                //   id\taddress\tname
-                // Requires Federation capability.
                 let required = Capability::Federation;
                 if !self.check_cap(peer_id, required) {
                     return DispatchResult::single(
-                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}")).into(),
+                        ProtocolError::Forbidden(format!("{peer_id} lacks {required:?}"))
+                            .to_frame_correlated(req_lane, req_txn),
                     );
                 }
 
@@ -396,25 +441,24 @@ impl<'a> Dispatcher<'a> {
 
                 let mut response = Frame::new("200 OK");
                 response.set_header("Accepted", accepted.to_string());
-                if let Some(lane) = frame.header("Lane") {
+                if let Some(lane) = req_lane {
                     response.set_header("Lane", lane);
                 }
-                if let Some(txn) = frame.header("Txn") {
+                if let Some(txn) = req_txn {
                     response.set_header("Txn", txn);
                 }
                 DispatchResult::single(response)
             }
 
-            // ── Unknown verb ───────────────────────────────────
+            // ── Unknown verb (§4.3: 501 NOT IMPLEMENTED) ───────
             _ => {
-                let err = ProtocolError::BadRequest(format!("unknown verb: {}", frame.verb));
-                DispatchResult::single(err.into())
+                let err = ProtocolError::NotImplemented(format!("unknown verb: {}", frame.verb));
+                DispatchResult::single(err.to_frame_correlated(req_lane, req_txn))
             }
         }
     }
 
-    /// Build a dynamic `200 MENU` response for `/warren` from the
-    /// peer table.
+    /// Build a dynamic `200 MENU` response for `/warren` from the peer table.
     async fn warren_response(&self, peers: &PeerTable, request: &Frame) -> Frame {
         let lane = request.header("Lane").unwrap_or("0");
         let txn = request.header("Txn").unwrap_or("");
@@ -442,46 +486,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ping_returns_pong() {
+    async fn ping_returns_pong_on_lane_zero() {
         let (cs, ee) = make_subsystems();
         let d = Dispatcher::new(&cs, &ee);
         let mut ping = Frame::new("PING");
         ping.set_header("Lane", "0");
         let result = d.dispatch(&ping, "test-peer").await;
+        assert!(result.send_response);
         assert_eq!(result.response.verb, "200");
         assert_eq!(result.response.args, vec!["PONG"]);
         assert_eq!(result.response.header("Lane"), Some("0"));
     }
 
     #[tokio::test]
-    async fn unknown_verb_returns_400() {
+    async fn ping_nonzero_lane_rejected() {
         let (cs, ee) = make_subsystems();
         let d = Dispatcher::new(&cs, &ee);
-        let frame = Frame::new("FROBNICATE");
-        let result = d.dispatch(&frame, "test-peer").await;
+        let mut ping = Frame::new("PING");
+        ping.set_header("Lane", "3");
+        let result = d.dispatch(&ping, "test-peer").await;
         assert_eq!(result.response.verb, "400");
     }
 
     #[tokio::test]
-    async fn ack_returns_ok() {
+    async fn unknown_verb_returns_501() {
         let (cs, ee) = make_subsystems();
         let d = Dispatcher::new(&cs, &ee);
-        let mut frame = Frame::new("ACK");
-        frame.set_header("Lane", "3");
-        frame.set_header("ACK", "10");
+        let mut frame = Frame::new("FROBNICATE");
+        frame.set_header("Lane", "1");
+        frame.set_header("Txn", "T-7");
         let result = d.dispatch(&frame, "test-peer").await;
-        assert_eq!(result.response.verb, "200");
+        assert_eq!(result.response.verb, "501");
+        assert_eq!(result.response.args, vec!["NOT", "IMPLEMENTED"]);
+        assert_eq!(result.response.header("Lane"), Some("1"));
+        assert_eq!(result.response.header("Txn"), Some("T-7"));
     }
 
     #[tokio::test]
-    async fn credit_returns_ok() {
+    async fn ack_and_credit_are_silent_one_way() {
         let (cs, ee) = make_subsystems();
         let d = Dispatcher::new(&cs, &ee);
-        let mut frame = Frame::new("CREDIT");
-        frame.set_header("Lane", "5");
-        frame.set_header("Credit", "+10");
-        let result = d.dispatch(&frame, "test-peer").await;
-        assert_eq!(result.response.verb, "200");
+        let mut ack = Frame::new("ACK");
+        ack.set_header("Lane", "3");
+        ack.set_header("ACK", "10");
+        let result = d.dispatch(&ack, "test-peer").await;
+        assert!(!result.send_response);
+
+        let mut credit = Frame::new("CREDIT");
+        credit.set_header("Lane", "5");
+        credit.set_header("Credit", "+10");
+        let result = d.dispatch(&credit, "test-peer").await;
+        assert!(!result.send_response);
+    }
+
+    #[tokio::test]
+    async fn subscribe_returns_200_subscribed_and_requires_nonzero_lane() {
+        let (cs, ee) = make_subsystems();
+        let d = Dispatcher::new(&cs, &ee);
+
+        let mut bad = Frame::with_args("SUBSCRIBE", vec!["/q/chat".into()]);
+        bad.set_header("Lane", "0");
+        bad.set_header("Txn", "Q0");
+        let r = d.dispatch(&bad, "test-peer").await;
+        assert_eq!(r.response.verb, "400");
+
+        let mut good = Frame::with_args("SUBSCRIBE", vec!["/q/chat".into()]);
+        good.set_header("Lane", "5");
+        good.set_header("Txn", "Q1");
+        let r = d.dispatch(&good, "test-peer").await;
+        assert_eq!(r.response.verb, "200");
+        assert_eq!(r.response.args, vec!["SUBSCRIBED"]);
+        assert_eq!(r.response.header("Lane"), Some("5"));
+        assert_eq!(r.response.header("Txn"), Some("Q1"));
     }
 
     #[tokio::test]

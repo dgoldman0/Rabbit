@@ -306,10 +306,16 @@ async fn pubsub_over_tls() {
 
     // Subscribe to a topic.
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/news".into()]);
-    sub.set_header("Lane", "L1");
+    sub.set_header("Lane", "1");
     tunnel.send_frame(&sub).await.unwrap();
     let resp = tunnel.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201");
+    assert_eq!(resp.verb, "200");
+
+    // Grant receive credit before events can be delivered on lane 1.
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", "1");
+    credit.set_header("Credit", "+4");
+    tunnel.send_frame(&credit).await.unwrap();
 
     // Publish an event.
     let mut publish = Frame::with_args("PUBLISH", vec!["/q/news".into()]);
@@ -321,6 +327,8 @@ async fn pubsub_over_tls() {
     // Receive the broadcast.
     let event = tunnel.recv_frame().await.unwrap().unwrap();
     assert_eq!(event.verb, "EVENT");
+    assert_eq!(event.header("Seq"), Some("1"));
+    assert_eq!(event.header("Event-Seq"), Some("1"));
     assert!(event.body.as_deref().unwrap().contains("TLS pub/sub works"));
 
     tunnel.close().await.unwrap();

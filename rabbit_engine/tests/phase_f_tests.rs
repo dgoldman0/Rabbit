@@ -49,7 +49,7 @@ async fn fetch(
 ) -> Frame {
     let d = Dispatcher::new(store, events).with_capabilities(caps);
     let mut f = Frame::with_args("FETCH", vec![selector.into()]);
-    f.set_header("Lane", "test");
+    f.set_header("Lane", "1");
     d.dispatch(&f, "test-peer").await.response
 }
 
@@ -63,7 +63,7 @@ async fn fetch_with_accept(
     let d = Dispatcher::new(store, events).with_capabilities(caps);
     let mut f = Frame::with_args("FETCH", vec![selector.into()]);
     f.set_header("Accept-View", accept);
-    f.set_header("Lane", "test");
+    f.set_header("Lane", "1");
     d.dispatch(&f, "test-peer").await.response
 }
 
@@ -138,7 +138,8 @@ async fn fetch_binary_returns_base64() {
     let caps = caps_with(&[Capability::Fetch, Capability::List]);
     let resp = fetch(&store, &events, &caps, "/9/logo").await;
     assert!(resp.verb.starts_with("200"), "verb was: {}", resp.verb);
-    assert_eq!(resp.header("Transfer"), Some("base64"));
+    assert_eq!(resp.header("Encoding"), Some("base64"));
+    assert_eq!(resp.header("Transfer"), None);
     assert_eq!(resp.header("View"), Some("image/png"));
 
     // Verify base64 round-trip
@@ -156,6 +157,7 @@ async fn fetch_text_has_no_transfer_header() {
     let caps = caps_with(&[Capability::Fetch, Capability::List]);
     let resp = fetch(&store, &events, &caps, "/0/readme").await;
     assert!(resp.verb.starts_with("200"), "verb was: {}", resp.verb);
+    assert_eq!(resp.header("Encoding"), None);
     assert_eq!(resp.header("Transfer"), None);
     assert_eq!(resp.body.as_deref(), Some("Hello world"));
 }
@@ -273,7 +275,8 @@ async fn describe_binary_shows_binary_type() {
     let resp = describe(&store, &events, &caps, "/9/logo").await;
     assert!(resp.verb.starts_with("200"), "verb was: {}", resp.verb);
     assert_eq!(resp.header("Type"), Some("binary"));
-    assert_eq!(resp.header("Length"), Some("4"));
+    assert_eq!(resp.header("Content-Length"), Some("4"));
+    assert_eq!(resp.header("Length"), None);
     assert_eq!(resp.header("View"), Some("image/png"));
 }
 
@@ -325,10 +328,10 @@ async fn binary_fetch_echoes_lane_and_txn() {
     let caps = caps_with(&[Capability::Fetch]);
     let d = Dispatcher::new(&store, &events).with_capabilities(&caps);
     let mut f = Frame::with_args("FETCH", vec!["/9/logo".into()]);
-    f.set_header("Lane", "bin-lane");
+    f.set_header("Lane", "7");
     f.set_header("Txn", "bin-txn-42");
     let resp = d.dispatch(&f, "test-peer").await.response;
-    assert_eq!(resp.header("Lane"), Some("bin-lane"));
+    assert_eq!(resp.header("Lane"), Some("7"));
     assert_eq!(resp.header("Txn"), Some("bin-txn-42"));
 }
 
@@ -340,10 +343,10 @@ async fn accept_view_406_echoes_lane_and_txn() {
     let d = Dispatcher::new(&store, &events).with_capabilities(&caps);
     let mut f = Frame::with_args("FETCH", vec!["/9/logo".into()]);
     f.set_header("Accept-View", "text/plain");
-    f.set_header("Lane", "neg-lane");
+    f.set_header("Lane", "8");
     f.set_header("Txn", "neg-txn-1");
     let resp = d.dispatch(&f, "test-peer").await.response;
     assert!(resp.verb.contains("406"), "verb was: {}", resp.verb);
-    assert_eq!(resp.header("Lane"), Some("neg-lane"));
+    assert_eq!(resp.header("Lane"), Some("8"));
     assert_eq!(resp.header("Txn"), Some("neg-txn-1"));
 }

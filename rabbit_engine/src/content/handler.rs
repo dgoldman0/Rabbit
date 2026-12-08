@@ -64,16 +64,11 @@ pub fn handle_fetch(store: &ContentStore, selector: &str, request: &Frame) -> Fr
                 let view = entry.view_type();
                 let accepted: Vec<&str> = accept.split(',').map(|s| s.trim()).collect();
                 if !accepted.iter().any(|a| *a == view || *a == "*/*") {
-                    let mut resp = Frame::new("406 NOT ACCEPTABLE");
-                    resp.set_header("Lane", lane);
-                    if !txn.is_empty() {
-                        resp.set_header("Txn", txn);
-                    }
-                    resp.set_body(format!(
+                    return ProtocolError::NotAcceptable(format!(
                         "no acceptable view: offered {}, accepted {:?}",
                         view, accepted
-                    ));
-                    return resp;
+                    ))
+                    .to_frame_correlated(Some(lane), (!txn.is_empty()).then_some(txn));
                 }
             }
 
@@ -85,10 +80,10 @@ pub fn handle_fetch(store: &ContentStore, selector: &str, request: &Frame) -> Fr
             response.set_header("View", entry.view_type());
             match entry {
                 ContentEntry::Binary(data, _) => {
-                    // Encode binary as base64 for text-based transport.
+                    // Encode binary as base64 for text-strict transport (§7.3).
                     use base64::Engine as _;
                     let encoded = base64::engine::general_purpose::STANDARD.encode(data);
-                    response.set_header("Transfer", "base64");
+                    response.set_header("Encoding", "base64");
                     response.set_body(encoded);
                 }
                 _ => {
@@ -113,8 +108,8 @@ pub fn handle_fetch(store: &ContentStore, selector: &str, request: &Frame) -> Fr
 ///
 /// Returns metadata about a selector without the full body:
 /// - `View`: content type (`text/rabbitmap` or `text/plain`)
-/// - `Length`: body size in bytes
-/// - `Type`: `menu`, `text`, or `topic`
+/// - `Content-Length`: content body size in bytes (distinct from frame `Length`)
+/// - `Type`: `menu`, `text`, `binary`, `ui`, or `topic`
 ///
 /// Also works for event topics: if the selector matches a known
 /// topic in the event engine, returns `Type: topic` with subscriber
@@ -143,7 +138,7 @@ pub fn handle_describe(
             response.set_header("Txn", txn);
         }
         response.set_header("View", entry.view_type());
-        response.set_header("Length", body_len.to_string());
+        response.set_header("Content-Length", body_len.to_string());
         response.set_header("Type", type_str);
         return response;
     }

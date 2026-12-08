@@ -134,9 +134,10 @@ pub async fn recv_frame_with_ping(
     loop {
         match conn.tunnel.recv_frame().await? {
             Some(f) if f.verb == "PING" => {
-                let pong = Frame::new("PONG");
+                let mut pong = Frame::new("200 PONG");
+                pong.set_header("Lane", "0");
                 conn.tunnel.send_frame(&pong).await?;
-                debug!("responded to PING with PONG");
+                debug!("responded to PING with 200 PONG");
             }
             other => return Ok(other),
         }
@@ -229,16 +230,23 @@ pub async fn subscribe_topic(
     topic: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut sub = Frame::with_args("SUBSCRIBE", vec![topic.to_string()]);
-    sub.set_header("Lane", "0");
+    sub.set_header("Lane", "1");
+    sub.set_header("Txn", "gui-sub");
     conn.tunnel.send_frame(&sub).await?;
 
     let ack = recv_frame_with_ping(conn)
         .await?
         .ok_or("tunnel closed during SUBSCRIBE")?;
 
-    if !ack.verb.starts_with("201") && !ack.verb.starts_with("200") {
+    if !ack.verb.starts_with("200") && !ack.verb.starts_with("201") {
         return Err(format!("SUBSCRIBE failed: {} {}", ack.verb, ack.args.join(" ")).into());
     }
+
+    // Grant initial credit on lane 1 so the burrow can deliver events (§8.2).
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", "1");
+    credit.set_header("Credit", "+64");
+    conn.tunnel.send_frame(&credit).await?;
 
     Ok(())
 }

@@ -187,14 +187,14 @@ async fn forwarding_no_route_returns_404() {
     // Send a frame targeted at an unknown burrow.
     let mut f = Frame::with_args("FETCH", vec!["/hello".into()]);
     f.set_header("Target", "unknown-burrow");
-    f.set_header("Lane", "L1");
+    f.set_header("Lane", "1");
     c.send_frame(&f).await.unwrap();
 
     let resp = c.recv_frame().await.unwrap().unwrap();
     assert_eq!(resp.verb, "404");
     assert!(resp.body.as_deref().unwrap_or("").contains("no route"));
     // Lane header echoed back.
-    assert_eq!(resp.header("Lane"), Some("L1"));
+    assert_eq!(resp.header("Lane"), Some("1"));
 
     c.close().await.unwrap();
     sh.await.unwrap().unwrap();
@@ -207,13 +207,13 @@ async fn forwarding_hop_count_zero_returns_400() {
     let mut f = Frame::with_args("FETCH", vec!["/hello".into()]);
     f.set_header("Target", "some-burrow");
     f.set_header("Hop-Count", "0");
-    f.set_header("Lane", "L2");
+    f.set_header("Lane", "2");
     c.send_frame(&f).await.unwrap();
 
     let resp = c.recv_frame().await.unwrap().unwrap();
     assert_eq!(resp.verb, "400");
     assert!(resp.body.as_deref().unwrap_or("").contains("hop count"));
-    assert_eq!(resp.header("Lane"), Some("L2"));
+    assert_eq!(resp.header("Lane"), Some("2"));
 
     c.close().await.unwrap();
     sh.await.unwrap().unwrap();
@@ -302,7 +302,7 @@ async fn resume_handshake_with_valid_token() {
     let sh = tokio::spawn(async move { server.handle_tunnel(&mut s).await });
 
     // Manual handshake with Resume header.
-    let mut hello = Frame::new("HELLO");
+    let mut hello = Frame::with_args("HELLO", vec!["RABBIT/1.0".into()]);
     hello.set_header("Resume", "resume-tok-xyz");
     c.send_frame(&hello).await.unwrap();
 
@@ -332,7 +332,7 @@ async fn resume_handshake_with_invalid_token_proceeds_as_fresh() {
     let sh = tokio::spawn(async move { server.handle_tunnel(&mut s).await });
 
     // Handshake with bogus Resume token — should proceed as fresh session.
-    let mut hello = Frame::new("HELLO");
+    let mut hello = Frame::with_args("HELLO", vec!["RABBIT/1.0".into()]);
     hello.set_header("Resume", "bogus-token");
     c.send_frame(&hello).await.unwrap();
 

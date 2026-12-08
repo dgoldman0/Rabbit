@@ -14,7 +14,7 @@
 
 use rabbit_engine::burrow::Burrow;
 use rabbit_engine::content::store::MenuItem;
-use rabbit_engine::dispatch::idem_cache::IdemCache;
+use rabbit_engine::dispatch::idem_cache::{IdemCache, IdemLookup};
 use rabbit_engine::dispatch::rate_limiter::RateLimiter;
 use rabbit_engine::events::engine::{EventEngine, QoS};
 use rabbit_engine::protocol::error::ProtocolError;
@@ -144,7 +144,7 @@ async fn rate_limit_returns_429_on_tunnel() {
     // Send frames up to the limit (5 general fps)
     for i in 0..5 {
         let mut f = Frame::with_args("LIST", vec!["/".into()]);
-        f.set_header("Lane", format!("L{}", i));
+        f.set_header("Lane", (i + 1).to_string());
         c.send_frame(&f).await.unwrap();
         let resp = c.recv_frame().await.unwrap().unwrap();
         assert!(
@@ -157,7 +157,7 @@ async fn rate_limit_returns_429_on_tunnel() {
 
     // 6th frame should get 429
     let mut f = Frame::with_args("LIST", vec!["/".into()]);
-    f.set_header("Lane", "L-overflow");
+    f.set_header("Lane", "6");
     c.send_frame(&f).await.unwrap();
     let resp = c.recv_frame().await.unwrap().unwrap();
     assert_eq!(resp.verb, "429");
@@ -229,17 +229,28 @@ async fn connection_limit_disabled_when_zero() {
 fn idem_cache_stores_and_retrieves() {
     let cache = IdemCache::new(60);
     let response = Frame::new("200 OK");
-    cache.insert("tok-1".into(), response.clone());
+    cache.insert_scoped(
+        "peer-a".into(),
+        "tok-1".into(),
+        "LIST".into(),
+        "/".into(),
+        None,
+        response,
+    );
 
-    let cached = cache.get("tok-1");
-    assert!(cached.is_some());
-    assert_eq!(cached.unwrap().verb, "200");
+    match cache.check("peer-a", "tok-1", "LIST", "/", None) {
+        IdemLookup::Hit(f) => assert_eq!(f.verb, "200"),
+        other => panic!("expected Hit, got {:?}", other),
+    }
 }
 
 #[test]
 fn idem_cache_miss_returns_none() {
     let cache = IdemCache::new(60);
-    assert!(cache.get("nonexistent").is_none());
+    assert!(matches!(
+        cache.check("peer-a", "nonexistent", "LIST", "/", None),
+        IdemLookup::Miss
+    ));
 }
 
 #[test]
@@ -254,7 +265,7 @@ async fn idem_token_deduplicates_requests() {
 
     // First request with Idem token
     let mut f1 = Frame::with_args("LIST", vec!["/".into()]);
-    f1.set_header("Lane", "L1");
+    f1.set_header("Lane", "1");
     f1.set_header("Idem", "unique-token-42");
     c.send_frame(&f1).await.unwrap();
     let resp1 = c.recv_frame().await.unwrap().unwrap();
@@ -265,7 +276,7 @@ async fn idem_token_deduplicates_requests() {
 
     // Second request with same Idem token → should get cached response
     let mut f2 = Frame::with_args("LIST", vec!["/".into()]);
-    f2.set_header("Lane", "L2");
+    f2.set_header("Lane", "2");
     f2.set_header("Idem", "unique-token-42");
     c.send_frame(&f2).await.unwrap();
     let resp2 = c.recv_frame().await.unwrap().unwrap();
@@ -275,6 +286,14 @@ async fn idem_token_deduplicates_requests() {
     );
     // Both responses should have the same body (cached)
     assert_eq!(resp1.body, resp2.body);
+
+    // Third request with same Idem token but different selector → 409 CONFLICT
+    let mut f3 = Frame::with_args("FETCH", vec!["/hello".into()]);
+    f3.set_header("Lane", "3");
+    f3.set_header("Idem", "unique-token-42");
+    c.send_frame(&f3).await.unwrap();
+    let resp3 = c.recv_frame().await.unwrap().unwrap();
+    assert_eq!(resp3.verb, "409");
 
     c.close().await.unwrap();
     sh.await.unwrap().unwrap();
@@ -383,7 +402,7 @@ async fn qos_header_accepted_on_subscribe() {
 
     let mut f = Frame::with_args("SUBSCRIBE", vec!["events/test".into()]);
     f.set_header("QoS", "stream");
-    f.set_header("Lane", "L1");
+    f.set_header("Lane", "1");
     c.send_frame(&f).await.unwrap();
     let resp = c.recv_frame().await.unwrap().unwrap();
     assert!(
@@ -600,7 +619,7 @@ async fn hardened_session_idem_then_rate_limit() {
     // 1 for the initial dispatch + 1 for the idem cache hit)
     for i in 0..3 {
         let mut f = Frame::with_args("LIST", vec!["/".into()]);
-        f.set_header("Lane", format!("R{}", i));
+        f.set_header("Lane", (i + 1).to_string());
         c.send_frame(&f).await.unwrap();
         let resp = c.recv_frame().await.unwrap().unwrap();
         assert!(

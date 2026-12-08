@@ -26,13 +26,16 @@ use crate::config::{AiChatConfig, Config};
 use crate::content::loader::load_content;
 use crate::content::search::SearchIndex;
 use crate::content::store::ContentStore;
-use crate::dispatch::idem_cache::IdemCache;
+use crate::dispatch::idem_cache::{IdemCache, IdemLookup};
 use crate::dispatch::rate_limiter::RateLimiter;
 use crate::dispatch::router::{DispatchResult, Dispatcher};
 use crate::events::continuity::ContinuityStore;
 use crate::events::engine::EventEngine;
 use crate::protocol::error::ProtocolError;
-use crate::protocol::frame::Frame;
+use crate::protocol::frame::{
+    parse_canonical_nonzero_u16, parse_canonical_nonzero_u64, parse_canonical_u16,
+    parse_credit_grant, Frame,
+};
 use crate::protocol::lane_manager::LaneManager;
 use crate::security::auth::{build_auth_proof, build_hello, Authenticator};
 use crate::security::identity::Identity;
@@ -301,12 +304,20 @@ impl Burrow {
             ));
         }
 
+        // ── Propagate frame size limit to wire tunnel ──────────
+        tunnel.set_max_frame_bytes(self.max_frame_bytes);
+
         // ── Handshake (with timeout) ───────────────────────────
         let handshake_timeout = Duration::from_secs(self.handshake_timeout_secs);
         let peer_id =
             match tokio::time::timeout(handshake_timeout, self.run_handshake(tunnel)).await {
-                Ok(result) => result?,
+                Ok(Ok(id)) => id,
+                Ok(Err(err)) => {
+                    self.active_connections.fetch_sub(1, Ordering::Relaxed);
+                    return Err(err);
+                }
                 Err(_) => {
+                    self.active_connections.fetch_sub(1, Ordering::Relaxed);
                     return Err(ProtocolError::Timeout("handshake timed out".into()));
                 }
             };
@@ -351,79 +362,134 @@ impl Burrow {
             tokio::select! {
                 // ── Inbound: frames from the tunnel ────────────
                 inbound = tunnel.recv_frame() => {
-                    let frame = match inbound? {
-                        Some(f) => f,
-                        None => {
+                    let frame = match inbound {
+                        Ok(Some(f)) => f,
+                        Ok(None) => {
                             debug!(peer_id = %peer_id, "tunnel closed");
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(peer_id = %peer_id, error = %err, "inbound frame error");
+                            let err_frame: Frame = err.clone().into();
+                            let _ = tunnel.send_frame(&err_frame).await;
                             break;
                         }
                     };
 
-                    // ── Max frame size enforcement ─────────────
+                    // ── Max frame size enforcement (in-memory fallback) ─
                     if let Some(ref body) = frame.body {
                         if body.len() > self.max_frame_bytes {
-                            let err_frame: Frame = ProtocolError::BadRequest(
-                                format!(
-                                    "frame body {} bytes exceeds limit {}",
-                                    body.len(),
-                                    self.max_frame_bytes
-                                ),
-                            )
-                            .into();
+                            let err_frame = ProtocolError::PayloadTooLarge(format!(
+                                "frame body {} bytes exceeds limit {}",
+                                body.len(),
+                                self.max_frame_bytes
+                            ))
+                            .to_frame_correlated(frame.header("Lane"), frame.header("Txn"));
                             tunnel.send_frame(&err_frame).await?;
                             continue;
                         }
+                    }
+
+                    // ── Keepalive 200 PONG recognition (§5.3) ──
+                    if frame.verb == "200"
+                        && frame.args.first().map(|s| s.as_str()) == Some("PONG")
+                    {
+                        awaiting_pong = false;
+                        missed_pongs = 0;
+                        continue;
+                    }
+
+                    // ── One-way flow control: ACK / CREDIT (§6) ─
+                    match frame.verb.as_str() {
+                        "ACK" => {
+                            let parsed_lane = frame
+                                .header("Lane")
+                                .ok_or_else(|| {
+                                    ProtocolError::BadRequest("ACK missing Lane header".into())
+                                })
+                                .and_then(parse_canonical_u16);
+                            let parsed_ack = frame
+                                .header("ACK")
+                                .ok_or_else(|| {
+                                    ProtocolError::BadRequest("ACK missing ACK header".into())
+                                })
+                                .and_then(parse_canonical_nonzero_u64);
+                            match (parsed_lane, parsed_ack) {
+                                (Ok(lid), Ok(ack_seq)) => {
+                                    if let Err(e) = lanes.ack(lid, ack_seq).await {
+                                        warn!(
+                                            peer_id = %peer_id,
+                                            lane = lid,
+                                            ack_seq,
+                                            error = %e,
+                                            "invalid ACK"
+                                        );
+                                        let err_frame = e.to_frame_correlated(
+                                            Some(&lid.to_string()),
+                                            None,
+                                        );
+                                        tunnel.send_frame(&err_frame).await?;
+                                    }
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    let err_frame: Frame = e.into();
+                                    tunnel.send_frame(&err_frame).await?;
+                                }
+                            }
+                            continue;
+                        }
+                        "CREDIT" => {
+                            let parsed_lane = frame
+                                .header("Lane")
+                                .ok_or_else(|| {
+                                    ProtocolError::BadRequest("CREDIT missing Lane header".into())
+                                })
+                                .and_then(parse_canonical_nonzero_u16);
+                            let parsed_credit = frame
+                                .header("Credit")
+                                .ok_or_else(|| {
+                                    ProtocolError::BadRequest("CREDIT missing Credit header".into())
+                                })
+                                .and_then(parse_credit_grant);
+                            match (parsed_lane, parsed_credit) {
+                                (Ok(lid), Ok(n)) => {
+                                    match lanes
+                                        .add_credit_and_flush_events(lid, n, retransmit_enabled)
+                                        .await
+                                    {
+                                        Ok(ready_events) => {
+                                            for ev in ready_events {
+                                                tunnel.send_frame(&ev).await?;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let err_frame = e.to_frame_correlated(
+                                                Some(&lid.to_string()),
+                                                None,
+                                            );
+                                            tunnel.send_frame(&err_frame).await?;
+                                        }
+                                    }
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    let err_frame: Frame = e.into();
+                                    tunnel.send_frame(&err_frame).await?;
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
 
                     // ── Rate limiting (H2) ─────────────────────
                     if self.rate_limiter.is_enabled() {
                         let is_publish = frame.verb == "PUBLISH";
                         if !self.rate_limiter.check(&peer_id, is_publish) {
-                            let mut err = Frame::new("429 FLOW-LIMIT");
-                            err.set_body("rate limit exceeded");
-                            if let Some(lane) = frame.header("Lane") {
-                                err.set_header("Lane", lane);
-                            }
+                            let err = ProtocolError::FlowLimit("rate limit exceeded".into())
+                                .to_frame_correlated(frame.header("Lane"), frame.header("Txn"));
                             tunnel.send_frame(&err).await?;
                             continue;
                         }
-                    }
-
-                    let lane_id: u16 = frame
-                        .header("Lane")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-
-                    // ── ACK/CREDIT/PONG: handle at tunnel level ─
-                    match frame.verb.as_str() {
-                        "PONG" => {
-                            awaiting_pong = false;
-                            missed_pongs = 0;
-                            continue;
-                        }
-                        "ACK" => {
-                            let ack_seq: u64 = frame
-                                .header("ACK")
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                            lanes.ack(lane_id, ack_seq).await;
-                            let mut resp = Frame::new("200 OK");
-                            resp.set_header("Lane", lane_id.to_string());
-                            tunnel.send_frame(&resp).await?;
-                            continue;
-                        }
-                        "CREDIT" => {
-                            let n: u32 = frame
-                                .header("Credit")
-                                .and_then(|s| s.trim_start_matches('+').parse().ok())
-                                .unwrap_or(0);
-                            lanes.add_credit(lane_id, n).await;
-                            let mut resp = Frame::new("200 OK");
-                            resp.set_header("Lane", lane_id.to_string());
-                            tunnel.send_frame(&resp).await?;
-                            continue;
-                        }
-                        _ => {}
                     }
 
                     // ── Hop-Count enforcement for forwarded frames ──
@@ -438,6 +504,9 @@ impl Burrow {
                                 err.set_body("hop count exceeded");
                                 if let Some(lane) = frame.header("Lane") {
                                     err.set_header("Lane", lane);
+                                }
+                                if let Some(txn) = frame.header("Txn") {
+                                    err.set_header("Txn", txn);
                                 }
                                 tunnel.send_frame(&err).await?;
                                 continue;
@@ -454,17 +523,45 @@ impl Burrow {
                                 if let Some(lane) = frame.header("Lane") {
                                     err.set_header("Lane", lane);
                                 }
+                                if let Some(txn) = frame.header("Txn") {
+                                    err.set_header("Txn", txn);
+                                }
                                 tunnel.send_frame(&err).await?;
                                 continue;
                             }
                         }
                     }
 
-                    // ── Idempotency check (H4) ─────────────────
+                    // ── Actor-scoped Idempotency check (§7.6) ──
+                    let req_selector = frame.args.first().map(|s| s.as_str()).unwrap_or("");
                     if let Some(idem_token) = frame.header("Idem") {
-                        if let Some(cached) = self.idem_cache.get(idem_token) {
-                            tunnel.send_frame(&cached).await?;
-                            continue;
+                        match self.idem_cache.check(
+                            &peer_id,
+                            idem_token,
+                            &frame.verb,
+                            req_selector,
+                            frame.body.as_deref(),
+                        ) {
+                            IdemLookup::Hit(mut cached) => {
+                                if let Some(lane) = frame.header("Lane") {
+                                    cached.set_header("Lane", lane);
+                                }
+                                if let Some(txn) = frame.header("Txn") {
+                                    cached.set_header("Txn", txn);
+                                }
+                                tunnel.send_frame(&cached).await?;
+                                continue;
+                            }
+                            IdemLookup::Conflict => {
+                                let err = ProtocolError::Conflict(format!(
+                                    "Idem token '{}' reused with different request parameters",
+                                    idem_token
+                                ))
+                                .to_frame_correlated(frame.header("Lane"), frame.header("Txn"));
+                                tunnel.send_frame(&err).await?;
+                                continue;
+                            }
+                            IdemLookup::Miss => {}
                         }
                     }
 
@@ -480,11 +577,11 @@ impl Burrow {
                         ).await {
                             Ok(r) => r,
                             Err(_) => {
-                                let mut err = Frame::new("408 TIMEOUT");
-                                err.set_body("dispatch timed out");
-                                if let Some(lane) = frame.header("Lane") {
-                                    err.set_header("Lane", lane);
-                                }
+                                let err = ProtocolError::Timeout("dispatch timed out".into())
+                                    .to_frame_correlated(
+                                        frame.header("Lane"),
+                                        frame.header("Txn"),
+                                    );
                                 tunnel.send_frame(&err).await?;
                                 continue;
                             }
@@ -495,14 +592,52 @@ impl Burrow {
 
                     // Cache response if Idem token is present.
                     if let Some(idem_token) = frame.header("Idem") {
-                        self.idem_cache.insert(idem_token.to_string(), result.response.clone());
+                        self.idem_cache.insert_scoped(
+                            peer_id.clone(),
+                            idem_token.to_string(),
+                            frame.verb.clone(),
+                            req_selector.to_string(),
+                            frame.body.as_deref(),
+                            result.response.clone(),
+                        );
                     }
 
-                    tunnel.send_frame(&result.response).await?;
+                    // Ensure subscribed application lane exists before sending response.
+                    if frame.verb == "SUBSCRIBE" && result.response.verb == "200" {
+                        if let Some(lid) = result
+                            .response
+                            .header("Lane")
+                            .and_then(|s| parse_canonical_nonzero_u16(s).ok())
+                        {
+                            lanes.ensure_lane(lid).await;
+                        }
+                    }
 
-                    // Same-tunnel extras (e.g. SUBSCRIBE replay).
-                    for extra in &result.extras {
-                        tunnel.send_frame(extra).await?;
+                    if result.send_response {
+                        tunnel.send_frame(&result.response).await?;
+                    }
+
+                    // Same-tunnel extras (e.g. SUBSCRIBE replay), credit-paced via LaneManager.
+                    for extra in result.extras {
+                        if extra.verb == "EVENT" {
+                            if let Some(lid) = extra
+                                .header("Lane")
+                                .and_then(|s| parse_canonical_nonzero_u16(s).ok())
+                            {
+                                match lanes
+                                    .enqueue_or_send_event(lid, extra, retransmit_enabled)
+                                    .await
+                                {
+                                    Ok(Some(ready)) => tunnel.send_frame(&ready).await?,
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        warn!(peer_id = %peer_id, lane = lid, error = %e, "replay EVENT refused");
+                                    }
+                                }
+                            }
+                        } else {
+                            tunnel.send_frame(&extra).await?;
+                        }
                     }
 
                     // Cross-tunnel broadcast via session manager.
@@ -514,19 +649,26 @@ impl Burrow {
                 // ── Outbound: fan-out frames from other tunnels ──
                 fanout = fanout_rx.recv() => {
                     match fanout {
-                        Some(mut frame) => {
-                            // Assign sequence number for retransmission tracking.
-                            let lane_id: u16 = frame
-                                .header("Lane")
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                            let seq = lanes.next_seq(lane_id).await;
-                            frame.set_header("Seq", seq.to_string());
-                            if retransmit_enabled {
-                                let data = frame.serialize();
-                                lanes.record_sent(lane_id, seq, data).await;
+                        Some(frame) => {
+                            if frame.verb == "EVENT" {
+                                if let Some(lid) = frame
+                                    .header("Lane")
+                                    .and_then(|s| parse_canonical_nonzero_u16(s).ok())
+                                {
+                                    match lanes
+                                        .enqueue_or_send_event(lid, frame, retransmit_enabled)
+                                        .await
+                                    {
+                                        Ok(Some(ready)) => tunnel.send_frame(&ready).await?,
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            warn!(peer_id = %peer_id, lane = lid, error = %e, "fanout EVENT refused");
+                                        }
+                                    }
+                                }
+                            } else {
+                                tunnel.send_frame(&frame).await?;
                             }
-                            tunnel.send_frame(&frame).await?;
                         }
                         None => {
                             // Session manager dropped our channel —
@@ -537,7 +679,7 @@ impl Burrow {
                     }
                 }
 
-                // ── Keepalive timer ────────────────────────────
+                // ── Keepalive timer (§5.3: PING with Lane: 0) ──
                 _ = keepalive_ticker.tick(), if keepalive_enabled => {
                     if awaiting_pong {
                         missed_pongs += 1;
@@ -546,7 +688,8 @@ impl Burrow {
                             break;
                         }
                     }
-                    let ping = Frame::new("PING");
+                    let mut ping = Frame::new("PING");
+                    ping.set_header("Lane", "0");
                     tunnel.send_frame(&ping).await?;
                     awaiting_pong = true;
                 }
@@ -580,9 +723,14 @@ impl Burrow {
                             body.push_str(&p.address);
                             body.push('\t');
                             body.push_str(&p.name);
-                            body.push('\n');
+                            body.push_str("\r\n");
                         }
                         let mut offer = Frame::with_args("OFFER", vec!["/warren".into()]);
+                        offer.set_header("Lane", "0");
+                        offer.set_header(
+                            "Txn",
+                            format!("offer-{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)),
+                        );
                         offer.set_body(body);
                         debug!(peer_id = %peer_id, count = peers_list.len(), "sending periodic OFFER");
                         tunnel.send_frame(&offer).await?;
@@ -611,19 +759,50 @@ impl Burrow {
             self.require_auth,
         );
 
-        let hello = tunnel
-            .recv_frame()
-            .await?
-            .ok_or_else(|| ProtocolError::BadHello("tunnel closed before HELLO".into()))?;
-        let response = auth.handle_hello(&hello)?;
+        let hello = match tunnel.recv_frame().await {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return Err(ProtocolError::BadHello(
+                    "tunnel closed before HELLO".into(),
+                ));
+            }
+            Err(err) => {
+                let err_frame: Frame = err.clone().into();
+                let _ = tunnel.send_frame(&err_frame).await;
+                return Err(err);
+            }
+        };
+        let response = match auth.handle_hello(&hello) {
+            Ok(resp) => resp,
+            Err(err) => {
+                // §5.1 Pre-establishment refusal: send uncorrelated error frame before closing.
+                let err_frame: Frame = err.clone().into();
+                let _ = tunnel.send_frame(&err_frame).await;
+                return Err(err);
+            }
+        };
         tunnel.send_frame(&response).await?;
 
         if !auth.is_authenticated() {
-            let auth_frame = tunnel
-                .recv_frame()
-                .await?
-                .ok_or_else(|| ProtocolError::BadHello("tunnel closed before AUTH".into()))?;
-            let ok = auth.handle_auth(&auth_frame)?;
+            let auth_frame = match tunnel.recv_frame().await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    return Err(ProtocolError::BadHello("tunnel closed before AUTH".into()));
+                }
+                Err(err) => {
+                    let err_frame: Frame = err.clone().into();
+                    let _ = tunnel.send_frame(&err_frame).await;
+                    return Err(err);
+                }
+            };
+            let ok = match auth.handle_auth(&auth_frame) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let err_frame: Frame = err.clone().into();
+                    let _ = tunnel.send_frame(&err_frame).await;
+                    return Err(err);
+                }
+            };
             tunnel.send_frame(&ok).await?;
         }
 
@@ -732,7 +911,7 @@ impl Burrow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AiChatConfig, Config};
+    use crate::config::Config;
     use crate::content::store::MenuItem;
     use crate::protocol::frame::Frame;
     use crate::transport::memory::memory_tunnel_pair;
@@ -919,23 +1098,36 @@ file = "readme.txt"
         let client = Burrow::in_memory("client");
         client.client_handshake(&mut c).await.unwrap();
 
-        // Subscribe.
+        // Subscribe on nonzero application lane 1.
         let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/test".into()]);
-        sub.set_header("Lane", "L1");
+        sub.set_header("Lane", "1");
+        sub.set_header("Txn", "Q1");
         c.send_frame(&sub).await.unwrap();
         let resp = c.recv_frame().await.unwrap().unwrap();
-        assert!(resp.verb == "201"); // 201 SUBSCRIBED
+        assert_eq!(resp.verb, "200");
+        assert_eq!(resp.args, vec!["SUBSCRIBED"]);
+
+        // Grant explicit credit before expecting EVENTs (§6 / §8.2).
+        let mut credit = Frame::new("CREDIT");
+        credit.set_header("Lane", "1");
+        credit.set_header("Credit", "+4");
+        c.send_frame(&credit).await.unwrap();
 
         // Publish.
         let mut publish = Frame::with_args("PUBLISH", vec!["/q/test".into()]);
+        publish.set_header("Lane", "2");
+        publish.set_header("Txn", "P1");
         publish.set_body("test event");
         c.send_frame(&publish).await.unwrap();
         let pub_resp = c.recv_frame().await.unwrap().unwrap();
-        assert!(pub_resp.verb == "204"); // 204 DONE
+        assert_eq!(pub_resp.verb, "204"); // 204 DONE
 
-        // The event broadcast frame should arrive.
+        // The event broadcast frame should arrive with both Seq and Event-Seq.
         let event_frame = c.recv_frame().await.unwrap().unwrap();
         assert_eq!(event_frame.verb, "EVENT");
+        assert_eq!(event_frame.header("Lane"), Some("1"));
+        assert_eq!(event_frame.header("Seq"), Some("1"));
+        assert_eq!(event_frame.header("Event-Seq"), Some("1"));
 
         c.close().await.unwrap();
         sh.await.unwrap().unwrap();

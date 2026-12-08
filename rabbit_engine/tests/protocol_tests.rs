@@ -91,23 +91,25 @@ fn pubsub_event_flow() {
     assert_eq!(parsed.verb, "SUBSCRIBE");
     assert_eq!(parsed.args, vec!["/q/chat"]);
 
-    // 201 SUBSCRIBED
-    let mut ack = Frame::new("201 SUBSCRIBED");
+    // 200 SUBSCRIBED
+    let mut ack = Frame::new("200 SUBSCRIBED");
     ack.set_header("Lane", "5");
     ack.set_header("Txn", "T-1");
     ack.set_header("Heartbeats", "30s");
     let wire = ack.serialize();
     let parsed = Frame::parse(&wire).unwrap();
-    assert_eq!(parsed.verb, "201");
+    assert_eq!(parsed.verb, "200");
 
     // EVENT delivery
     let mut event = Frame::with_args("EVENT", vec!["/q/chat".into()]);
     event.set_header("Lane", "5");
-    event.set_header("Seq", "42");
+    event.set_header("Seq", "1");
+    event.set_header("Event-Seq", "42");
     event.set_body("Hello from oak-parent1!");
     let wire = event.serialize();
     let parsed = Frame::parse(&wire).unwrap();
-    assert_eq!(parsed.header("Seq"), Some("42"));
+    assert_eq!(parsed.header("Seq"), Some("1"));
+    assert_eq!(parsed.header("Event-Seq"), Some("42"));
     assert_eq!(parsed.body.as_deref(), Some("Hello from oak-parent1!"));
 }
 
@@ -137,7 +139,7 @@ fn error_frames_are_parseable() {
 
 #[test]
 fn lane_sends_frames_with_credit() {
-    let mut lane = Lane::new(3);
+    let mut lane = Lane::with_credits(3, 1);
     let txn = TxnCounter::new();
 
     // Build a frame, serialize it, try to send via lane
@@ -153,21 +155,21 @@ fn lane_sends_frames_with_credit() {
 
 #[test]
 fn lane_queues_when_no_credit_then_flushes() {
-    let mut lane = Lane::with_credits(1, 0);
+    let mut lane = Lane::new(1);
 
     let mut frame1 = Frame::new("PING");
-    frame1.set_header("Lane", "1");
+    frame1.set_header("Lane", "0");
     let wire1 = frame1.serialize();
 
     let mut frame2 = Frame::new("PING");
-    frame2.set_header("Lane", "1");
+    frame2.set_header("Lane", "0");
     let wire2 = frame2.serialize();
 
     assert!(lane.try_send(wire1.clone()).is_none());
     assert!(lane.try_send(wire2.clone()).is_none());
     assert_eq!(lane.pending_count(), 2);
 
-    let flushed = lane.add_credit(2);
+    let flushed = lane.add_credit(2).unwrap();
     assert_eq!(flushed.len(), 2);
 
     // Flushed frames should be valid parseable frames
@@ -185,10 +187,13 @@ async fn lane_manager_full_flow() {
     let txn = TxnCounter::new();
 
     // Allocate sequences on lane 5
-    let seq1 = mgr.next_seq(5).await;
-    let seq2 = mgr.next_seq(5).await;
+    let seq1 = mgr.next_seq(5).await.unwrap();
+    let seq2 = mgr.next_seq(5).await.unwrap();
     assert_eq!(seq1, 1);
     assert_eq!(seq2, 2);
+
+    // Grant send credit before sending
+    mgr.add_credit(5, 2).await.unwrap();
 
     // Build and send a frame
     let mut frame = Frame::with_args("EVENT", vec!["/q/news".into()]);
@@ -201,9 +206,10 @@ async fn lane_manager_full_flow() {
     let result = mgr.send_or_queue(5, wire).await;
     assert!(result.is_some());
 
-    // Record inbound and ack
+    // Grant receive credit, record inbound, and ack
+    mgr.grant_recv_credit(5, 2).await.unwrap();
     assert!(mgr.record_inbound(5, 1).await.is_ok());
-    mgr.ack(5, 1).await;
+    mgr.ack(5, 1).await.unwrap();
 }
 
 #[tokio::test]
@@ -211,10 +217,11 @@ async fn lane_manager_concurrent_sends() {
     let mgr = Arc::new(LaneManager::new());
     let mut handles = Vec::new();
 
-    // 10 tasks each sending 50 frames on their own lane
-    for lane_id in 0u16..10 {
+    // 10 tasks each granted 16 credits and sending 50 frames on their own lane
+    for lane_id in 1u16..=10 {
         let mgr = mgr.clone();
         handles.push(tokio::spawn(async move {
+            mgr.add_credit(lane_id, 16).await.unwrap();
             let mut sent = 0usize;
             let mut queued = 0usize;
             for i in 0..50 {
@@ -236,7 +243,7 @@ async fn lane_manager_concurrent_sends() {
         total_queued += q;
     }
 
-    // Each lane has 16 default credits, so 16 sent + 34 queued per lane
+    // Each lane has 16 granted credits, so 16 sent + 34 queued per lane
     assert_eq!(total_sent, 160); // 10 * 16
     assert_eq!(total_queued, 340); // 10 * 34
 

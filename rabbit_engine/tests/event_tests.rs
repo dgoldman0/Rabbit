@@ -25,7 +25,9 @@ fn full_pubsub_lifecycle() {
     // Publish again
     let (frames, _) = engine.publish("/q/chat", "Second message");
     assert_eq!(frames.len(), 2);
-    assert!(frames.iter().all(|(_, f)| f.header("Seq") == Some("2")));
+    assert!(frames
+        .iter()
+        .all(|(_, f)| f.header("Event-Seq") == Some("2")));
 
     // Unsubscribe bob
     assert!(engine.unsubscribe("/q/chat", "bob"));
@@ -49,9 +51,9 @@ fn replay_on_late_subscribe() {
     // Late subscriber wants everything after seq 2
     let replay = engine.subscribe("/q/log", "latecomer", "10", Some(2));
     assert_eq!(replay.len(), 3);
-    assert_eq!(replay[0].header("Seq"), Some("3"));
-    assert_eq!(replay[1].header("Seq"), Some("4"));
-    assert_eq!(replay[2].header("Seq"), Some("5"));
+    assert_eq!(replay[0].header("Event-Seq"), Some("3"));
+    assert_eq!(replay[1].header("Event-Seq"), Some("4"));
+    assert_eq!(replay[2].header("Event-Seq"), Some("5"));
     assert_eq!(replay[0].body.as_deref(), Some("c"));
 }
 
@@ -190,9 +192,9 @@ fn engine_restore_from_continuity() {
     assert_eq!(replay[0].body.as_deref(), Some("old-4"));
     assert_eq!(replay[1].body.as_deref(), Some("old-5"));
 
-    // New publish should get seq 6
+    // New publish should get Event-Seq 6
     let (frames, _) = engine.publish("/q/chat", "new-event");
-    assert_eq!(frames[0].1.header("Seq"), Some("6"));
+    assert_eq!(frames[0].1.header("Event-Seq"), Some("6"));
 }
 
 #[test]

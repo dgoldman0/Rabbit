@@ -259,10 +259,16 @@ async fn pubsub_across_tunnel() {
 
     // Subscribe.
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/news".into()]);
-    sub.set_header("Lane", "L1");
+    sub.set_header("Lane", "1");
     c.send_frame(&sub).await.unwrap();
     let resp = c.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201"); // 201 SUBSCRIBED
+    assert_eq!(resp.verb, "200"); // 200 SUBSCRIBED
+
+    // Grant send credit on lane 1 before events can be delivered.
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", "1");
+    credit.set_header("Credit", "+4");
+    c.send_frame(&credit).await.unwrap();
 
     // Publish.
     let mut pub_frame = Frame::with_args("PUBLISH", vec!["/q/news".into()]);
@@ -274,6 +280,8 @@ async fn pubsub_across_tunnel() {
     // Should receive the event.
     let event = c.recv_frame().await.unwrap().unwrap();
     assert_eq!(event.verb, "EVENT");
+    assert_eq!(event.header("Seq"), Some("1"));
+    assert_eq!(event.header("Event-Seq"), Some("1"));
     assert_eq!(event.body.as_deref(), Some("breaking news"));
 
     c.close().await.unwrap();

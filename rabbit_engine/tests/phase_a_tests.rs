@@ -139,12 +139,12 @@ async fn authenticated_caps_full_access() {
     let sh = tokio::spawn(async move { server.handle_tunnel(&mut s).await });
     client.client_handshake(&mut c).await.unwrap();
 
-    // SUBSCRIBE → 201 (authenticated has Subscribe).
+    // SUBSCRIBE → 200 SUBSCRIBED (authenticated has Subscribe).
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/test".into()]);
-    sub.set_header("Lane", "L1");
+    sub.set_header("Lane", "1");
     c.send_frame(&sub).await.unwrap();
     let resp = c.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201", "authenticated SUBSCRIBE should work");
+    assert_eq!(resp.verb, "200", "authenticated SUBSCRIBE should work");
 
     // PUBLISH → 204 (authenticated has Publish).
     let mut pub_f = Frame::with_args("PUBLISH", vec!["/q/test".into()]);
@@ -187,12 +187,12 @@ async fn revoked_cap_blocks_verb() {
     let sh = tokio::spawn(async move { server.handle_tunnel(&mut s).await });
     client.client_handshake(&mut c).await.unwrap();
 
-    // SUBSCRIBE → 201 (has Subscribe).
+    // SUBSCRIBE → 200 SUBSCRIBED (has Subscribe).
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/test".into()]);
-    sub.set_header("Lane", "L1");
+    sub.set_header("Lane", "1");
     c.send_frame(&sub).await.unwrap();
     let resp = c.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201");
+    assert_eq!(resp.verb, "200");
 
     // PUBLISH → should still work because handle_tunnel grants default caps
     // (Fetch + List + Subscribe + Publish) for authenticated peers.
@@ -227,11 +227,17 @@ async fn continuity_survives_restart() {
         let client = Burrow::in_memory("pub-client");
         client.client_handshake(&mut c).await.unwrap();
 
-        // Subscribe first (needed for pub/sub).
+        // Subscribe first (needed for pub/sub) and grant lane credit.
         let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/data".into()]);
-        sub.set_header("Lane", "L1");
+        sub.set_header("Lane", "1");
         c.send_frame(&sub).await.unwrap();
-        let _ = c.recv_frame().await.unwrap().unwrap(); // 201 SUBSCRIBED
+        let sub_resp = c.recv_frame().await.unwrap().unwrap(); // 200 SUBSCRIBED
+        assert_eq!(sub_resp.verb, "200");
+
+        let mut credit = Frame::new("CREDIT");
+        credit.set_header("Lane", "1");
+        credit.set_header("Credit", "+10");
+        c.send_frame(&credit).await.unwrap();
 
         // Publish 5 events.
         for i in 1..=5 {
@@ -271,11 +277,10 @@ async fn continuity_survives_restart() {
 
 // ── Lane Manager ──────────────────────────────────────────────────
 
-/// ACK and CREDIT frames are handled by the lane manager.
+/// ACK and CREDIT frames are one-way flow-control signals handled by the lane manager.
 #[tokio::test]
 async fn lane_ack_and_credit() {
-    let mut server = Burrow::in_memory("lane-server");
-    server.require_auth = false;
+    let server = Burrow::in_memory("lane-server");
 
     let (mut c, mut s) = memory_tunnel_pair("c", "s");
     let sh = tokio::spawn(async move { server.handle_tunnel(&mut s).await });
@@ -283,23 +288,46 @@ async fn lane_ack_and_credit() {
     let client = Burrow::in_memory("client");
     client.client_handshake(&mut c).await.unwrap();
 
-    // Send ACK.
-    let mut ack = Frame::new("ACK");
-    ack.set_header("Lane", "5");
-    ack.set_header("ACK", "10");
-    c.send_frame(&ack).await.unwrap();
-    let resp = c.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "200");
-    assert_eq!(resp.header("Lane"), Some("5"));
+    // Subscribe on lane 5 (starts with zero send credit).
+    let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/flow".into()]);
+    sub.set_header("Lane", "5");
+    c.send_frame(&sub).await.unwrap();
+    let sub_resp = c.recv_frame().await.unwrap().unwrap();
+    assert_eq!(sub_resp.verb, "200");
+    assert_eq!(sub_resp.header("Lane"), Some("5"));
 
-    // Send CREDIT.
+    // Publish an event — queued on lane 5 until CREDIT arrives.
+    let mut pub_f = Frame::with_args("PUBLISH", vec!["/q/flow".into()]);
+    pub_f.set_body("paced-event");
+    c.send_frame(&pub_f).await.unwrap();
+    let done = c.recv_frame().await.unwrap().unwrap();
+    assert_eq!(done.verb, "204");
+
+    // Grant +1 credit (one-way: flushes EVENT without emitting 200 OK).
     let mut credit = Frame::new("CREDIT");
     credit.set_header("Lane", "5");
-    credit.set_header("Credit", "+32");
+    credit.set_header("Credit", "+1");
     c.send_frame(&credit).await.unwrap();
-    let resp = c.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "200");
-    assert_eq!(resp.header("Lane"), Some("5"));
+
+    let ev = c.recv_frame().await.unwrap().unwrap();
+    assert_eq!(ev.verb, "EVENT");
+    assert_eq!(ev.header("Lane"), Some("5"));
+    assert_eq!(ev.header("Seq"), Some("1"));
+    assert_eq!(ev.body.as_deref(), Some("paced-event"));
+
+    // Send cumulative ACK for Seq 1 (one-way: produces no 200 OK).
+    let mut ack = Frame::new("ACK");
+    ack.set_header("Lane", "5");
+    ack.set_header("ACK", "1");
+    c.send_frame(&ack).await.unwrap();
+
+    // Follow with PING to confirm ACK emitted no reply and tunnel stays healthy.
+    let mut ping = Frame::new("PING");
+    ping.set_header("Lane", "0");
+    c.send_frame(&ping).await.unwrap();
+    let pong = c.recv_frame().await.unwrap().unwrap();
+    assert_eq!(pong.verb, "200");
+    assert_eq!(pong.args, vec!["PONG"]);
 
     c.close().await.unwrap();
     sh.await.unwrap().unwrap();

@@ -1,20 +1,25 @@
-//! TLS tunnel implementation.
+//! TLS tunnel implementation with pre-allocation frame bounds (`SPECS.md` §4.1).
 //!
 //! `TlsTunnel<S>` wraps any `AsyncRead + AsyncWrite` stream (typically
 //! a `tokio_rustls` client or server TLS stream) and implements the
 //! [`Tunnel`](super::tunnel::Tunnel) trait for frame-level I/O.
 //!
-//! Frame reading is buffered: we read lines until `End:\r\n`, extract
-//! the `Length` header, then read exactly that many body bytes.  This
-//! correctly handles bodies that contain `End:` or other header-like
-//! content.
+//! Frame reading enforces exact CRLF header termination, bounded header
+//! size, strict header syntax, and pre-allocation `Length` checks before
+//! allocating or reading body bytes.
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
 use crate::protocol::error::ProtocolError;
-use crate::protocol::frame::Frame;
+use crate::protocol::frame::{parse_header_lines, Frame};
 
 use super::tunnel::Tunnel;
+
+/// Default maximum frame body size (1 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 1_048_576;
+
+/// Default maximum header block size (64 KiB).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 65_536;
 
 /// A TLS tunnel that exchanges frames over an async byte stream.
 ///
@@ -24,6 +29,7 @@ pub struct TlsTunnel<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Un
     reader: BufReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
     peer_id: String,
+    max_frame_bytes: usize,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TlsTunnel<S> {
@@ -37,7 +43,14 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TlsTunnel<S
             reader: BufReader::new(read_half),
             writer: write_half,
             peer_id,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         }
+    }
+
+    /// Builder method to configure the maximum inbound body size.
+    pub fn with_max_frame_bytes(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = limit;
+        self
     }
 
     /// Update the peer ID (e.g., after the Rabbit handshake completes).
@@ -61,7 +74,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Tunnel for 
     }
 
     async fn recv_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
-        read_frame_from_stream(&mut self.reader).await
+        read_frame_from_stream_bounded(
+            &mut self.reader,
+            DEFAULT_MAX_HEADER_BYTES,
+            self.max_frame_bytes,
+        )
+        .await
     }
 
     fn peer_id(&self) -> &str {
@@ -74,32 +92,42 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Tunnel for 
             .await
             .map_err(|e| ProtocolError::InternalError(format!("tunnel shutdown failed: {}", e)))
     }
+
+    fn set_max_frame_bytes(&mut self, limit: usize) {
+        self.max_frame_bytes = limit;
+    }
 }
 
-/// Read a single complete frame from a buffered async reader.
-///
-/// Algorithm:
-/// 1. Read lines until `End:\r\n` is found (header block).
-/// 2. Scan headers for `Length: <n>`.
-/// 3. If present, read exactly `n` bytes of body.
-/// 4. Concatenate header block + body and parse with `Frame::parse`.
-///
-/// Returns `Ok(None)` on clean EOF (no partial data read).
+/// Read a single complete frame from a buffered async reader using default bounds.
 pub async fn read_frame_from_stream<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<Option<Frame>, ProtocolError> {
-    let mut header_block = String::new();
+    read_frame_from_stream_bounded(reader, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_FRAME_BYTES).await
+}
+
+/// Read a single complete frame from a buffered async reader with explicit
+/// pre-allocation header and body size bounds (`SPECS.md` §4.1 rule 6).
+///
+/// Returns `Ok(None)` on clean EOF before any bytes of a new frame are read.
+pub async fn read_frame_from_stream_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> Result<Option<Frame>, ProtocolError> {
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut header_bytes_read: usize = 0;
 
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| ProtocolError::InternalError(format!("tunnel read line failed: {}", e)))?;
+        let mut line_buf: Vec<u8> = Vec::new();
+        let n = read_bounded_line(
+            reader,
+            &mut line_buf,
+            max_header_bytes.saturating_sub(header_bytes_read),
+        )
+        .await?;
 
         if n == 0 {
-            // EOF
-            if header_block.is_empty() {
+            if header_lines.is_empty() {
                 return Ok(None); // Clean close
             }
             return Err(ProtocolError::BadRequest(
@@ -107,49 +135,121 @@ pub async fn read_frame_from_stream<R: AsyncBufReadExt + Unpin>(
             ));
         }
 
-        header_block.push_str(&line);
+        header_bytes_read = header_bytes_read.saturating_add(n);
 
-        if line == "End:\r\n" {
+        // Enforce exact CRLF termination (no bare LF, no inner CR).
+        if line_buf.len() < 2 || !line_buf.ends_with(b"\r\n") {
+            return Err(ProtocolError::BadRequest(
+                "bare LF or missing CRLF in frame header".into(),
+            ));
+        }
+        let content_bytes = &line_buf[..line_buf.len() - 2];
+        if content_bytes.contains(&b'\r') {
+            return Err(ProtocolError::BadRequest(
+                "bare CR in frame header".into(),
+            ));
+        }
+
+        let line_str = std::str::from_utf8(content_bytes).map_err(|e| {
+            ProtocolError::BadRequest(format!("invalid UTF-8 in frame header: {e}"))
+        })?;
+
+        if line_str == "End:" {
+            if header_lines.is_empty() {
+                return Err(ProtocolError::BadRequest(
+                    "End: marker without start line".into(),
+                ));
+            }
             break;
         }
+
+        header_lines.push(line_str.to_string());
     }
 
-    // Extract Length header from the raw header text
-    let body_len = extract_length(&header_block);
+    let line_refs: Vec<&str> = header_lines.iter().map(|s| s.as_str()).collect();
+    let (verb, args, headers, parsed_length) = parse_header_lines(&line_refs)?;
 
-    if let Some(len) = body_len {
-        let mut body_buf = vec![0u8; len];
-        reader
-            .read_exact(&mut body_buf)
-            .await
-            .map_err(|e| ProtocolError::InternalError(format!("tunnel read body failed: {}", e)))?;
-        let body_str = String::from_utf8(body_buf).map_err(|e| {
-            ProtocolError::BadRequest(format!("invalid UTF-8 in frame body: {}", e))
-        })?;
-        header_block.push_str(&body_str);
-    }
+    let body = if let Some(len) = parsed_length {
+        // Pre-allocation bound check BEFORE allocating `body_buf`.
+        if len > max_body_bytes {
+            return Err(ProtocolError::PayloadTooLarge(format!(
+                "frame body {} bytes exceeds limit {}",
+                len, max_body_bytes
+            )));
+        }
+        if len == 0 {
+            None
+        } else {
+            let mut body_buf = vec![0u8; len];
+            reader
+                .read_exact(&mut body_buf)
+                .await
+                .map_err(|e| ProtocolError::BadRequest(format!("truncated frame body: {}", e)))?;
+            let body_str = String::from_utf8(body_buf).map_err(|e| {
+                ProtocolError::BadRequest(format!("invalid UTF-8 in frame body: {}", e))
+            })?;
+            Some(body_str)
+        }
+    } else {
+        None
+    };
 
-    Frame::parse(&header_block).map(Some)
+    Ok(Some(Frame {
+        verb,
+        args,
+        headers,
+        body,
+    }))
 }
 
-/// Scan the header block for a `Length: <n>` header and return the value.
-fn extract_length(header_block: &str) -> Option<usize> {
-    for line in header_block.lines() {
-        if let Some(rest) = line.strip_prefix("Length:") {
-            return rest.trim().parse().ok();
+/// Read bytes up to and including `b'\n'`, failing with `PayloadTooLarge`
+/// before buffering more than `max_bytes`.
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, ProtocolError> {
+    let mut total = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| ProtocolError::InternalError(format!("tunnel read failed: {}", e)))?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+
+        if let Some(lf_idx) = available.iter().position(|&b| b == b'\n') {
+            let take = lf_idx + 1;
+            if total.saturating_add(take) > max_bytes {
+                return Err(ProtocolError::PayloadTooLarge(
+                    "frame header exceeds maximum size".into(),
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        } else {
+            let take = available.len();
+            if total.saturating_add(take) > max_bytes {
+                return Err(ProtocolError::PayloadTooLarge(
+                    "frame header exceeds maximum size".into(),
+                ));
+            }
+            out.extend_from_slice(available);
+            reader.consume(take);
+            total += take;
         }
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncWriteExt};
 
     #[tokio::test]
     async fn tls_tunnel_over_duplex_stream() {
-        // Use a tokio duplex stream as a fake transport
         let (client_stream, server_stream) = duplex(8192);
 
         let mut client = TlsTunnel::new(client_stream, "server".to_string());
@@ -201,21 +301,52 @@ mod tests {
         let mut client = TlsTunnel::new(client_stream, "server".to_string());
         let mut server = TlsTunnel::new(server_stream, "client".to_string());
 
-        for i in 0..50 {
-            let mut frame = Frame::new("EVENT");
+        for i in 1..=50 {
+            let mut frame = Frame::with_args("EVENT", vec!["/q/test".into()]);
+            frame.set_header("Lane", "1");
             frame.set_header("Seq", i.to_string());
+            frame.set_header("Event-Seq", i.to_string());
             frame.set_body(format!("event-{}", i));
             client.send_frame(&frame).await.unwrap();
         }
 
-        for i in 0..50 {
+        for i in 1..=50 {
             let received = server.recv_frame().await.unwrap().unwrap();
             assert_eq!(received.header("Seq"), Some(i.to_string().as_str()));
+            assert_eq!(received.header("Event-Seq"), Some(i.to_string().as_str()));
             assert_eq!(
                 received.body.as_deref(),
                 Some(format!("event-{}", i).as_str())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_allocation_body_bound_rejects_huge_length() {
+        let (mut writer, reader) = duplex(4096);
+        let mut server = TlsTunnel::new(reader, "client".to_string()).with_max_frame_bytes(64);
+
+        // Send only headers declaring a 10 GiB body (no body bytes sent at all).
+        writer
+            .write_all(b"200 CONTENT\r\nLane: 1\r\nLength: 10737418240\r\nEnd:\r\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let err = server.recv_frame().await.unwrap_err();
+        assert!(matches!(err, ProtocolError::PayloadTooLarge(_)));
+    }
+
+    #[tokio::test]
+    async fn duplex_rejects_bare_lf_headers() {
+        let (mut writer, reader) = duplex(4096);
+        let mut server = TlsTunnel::new(reader, "client".to_string());
+
+        writer.write_all(b"PING\nLane: 0\nEnd:\n").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let err = server.recv_frame().await.unwrap_err();
+        assert!(matches!(err, ProtocolError::BadRequest(_)));
     }
 
     #[tokio::test]

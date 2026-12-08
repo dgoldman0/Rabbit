@@ -34,4 +34,8 @@ pub trait Tunnel: Send {
 
     /// Close the tunnel gracefully.
     async fn close(&mut self) -> Result<(), ProtocolError>;
+
+    /// Configure the maximum inbound frame body size enforced before
+    /// allocating body buffers on wire transports.
+    fn set_max_frame_bytes(&mut self, _limit: usize) {}
 }

@@ -265,7 +265,9 @@ async fn connect_to_peer(
             None => break,
         };
         let result = dispatcher.dispatch(&frame, &server_id).await;
-        tunnel.send_frame(&result.response).await?;
+        if result.send_response {
+            tunnel.send_frame(&result.response).await?;
+        }
         for extra in &result.extras {
             tunnel.send_frame(extra).await?;
         }

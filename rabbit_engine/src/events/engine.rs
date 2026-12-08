@@ -79,10 +79,15 @@ impl TopicState {
     }
 
     /// Build an EVENT frame for a given event on a topic.
+    ///
+    /// Sets durable `Event-Seq` and `View: text/plain`. Lane-local transport
+    /// `Seq` is assigned by the tunnel's `LaneManager` upon transmission
+    /// (`SPECS.md` §8.2).
     fn event_frame(topic: &str, event: &Event, lane: &str) -> Frame {
         let mut frame = Frame::with_args("EVENT", vec![topic.to_string()]);
         frame.set_header("Lane", lane);
-        frame.set_header("Seq", event.seq.to_string());
+        frame.set_header("Event-Seq", event.seq.to_string());
+        frame.set_header("View", "text/plain");
         frame.set_body(&event.body);
         frame
     }
@@ -318,7 +323,9 @@ mod tests {
         assert_eq!(frames[0].0, "alice");
         assert_eq!(frames[0].1.verb, "EVENT");
         assert_eq!(frames[0].1.args, vec!["/q/chat"]);
-        assert_eq!(frames[0].1.header("Seq"), Some("1"));
+        assert_eq!(frames[0].1.header("Event-Seq"), Some("1"));
+        assert_eq!(frames[0].1.header("Seq"), None);
+        assert_eq!(frames[0].1.header("View"), Some("text/plain"));
         assert_eq!(frames[0].1.body.as_deref(), Some("Hello!"));
         assert_eq!(event.seq, 1);
         assert_eq!(event.body, "Hello!");
@@ -358,8 +365,8 @@ mod tests {
         // New subscriber asks for replay from seq 1 (gets events 2 and 3)
         let replay = engine.subscribe("/q/log", "alice", "5", Some(1));
         assert_eq!(replay.len(), 2);
-        assert_eq!(replay[0].header("Seq"), Some("2"));
-        assert_eq!(replay[1].header("Seq"), Some("3"));
+        assert_eq!(replay[0].header("Event-Seq"), Some("2"));
+        assert_eq!(replay[1].header("Event-Seq"), Some("3"));
     }
 
     #[test]
@@ -446,10 +453,10 @@ mod tests {
         engine.load_events("/q/restored", events);
         assert_eq!(engine.event_count("/q/restored"), 2);
 
-        // Next publish should get seq 3
+        // Next publish should get Event-Seq 3
         engine.subscribe("/q/restored", "alice", "1", None);
         let (frames, event) = engine.publish("/q/restored", "new");
-        assert_eq!(frames[0].1.header("Seq"), Some("3"));
+        assert_eq!(frames[0].1.header("Event-Seq"), Some("3"));
         assert_eq!(event.seq, 3);
     }
 

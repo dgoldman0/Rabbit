@@ -51,9 +51,11 @@ async fn keepalive_ping_pong_happy_path() {
         .unwrap()
         .unwrap();
     assert_eq!(frame.verb, "PING");
+    assert_eq!(frame.header("Lane"), Some("0"));
 
-    // Respond with PONG — tunnel stays alive.
-    let pong = Frame::new("PONG");
+    // Respond with 200 PONG on Lane 0 — tunnel stays alive.
+    let mut pong = Frame::new("200 PONG");
+    pong.set_header("Lane", "0");
     client.send_frame(&pong).await.unwrap();
 
     // We should receive another PING (not a disconnect).
@@ -138,7 +140,7 @@ async fn handshake_timeout() {
     );
 }
 
-// ── Max frame size: oversized body gets 400 ────────────────────
+// ── Max frame size: oversized body gets 413 ────────────────────
 
 #[tokio::test]
 async fn max_frame_size_rejected() {
@@ -155,15 +157,15 @@ async fn max_frame_size_rejected() {
     big.set_body(&big_body);
     client.send_frame(&big).await.unwrap();
 
-    // Server should respond with a 400 error.
+    // Server should respond with 413 PAYLOAD TOO LARGE.
     let resp = tokio::time::timeout(Duration::from_secs(2), client.recv_frame())
         .await
         .expect("timed out waiting for error response")
         .unwrap()
         .unwrap();
-    assert!(
-        resp.verb.starts_with("400"),
-        "expected 400 response, got: {}",
+    assert_eq!(
+        resp.verb, "413",
+        "expected 413 response, got: {}",
         resp.verb
     );
 
@@ -176,11 +178,11 @@ async fn max_frame_size_rejected() {
         .unwrap()
         .unwrap();
     // LIST / on an empty in_memory burrow returns 404 (no content).
-    // The key assertion is that we get a *valid response* (not 400),
+    // The key assertion is that we get a valid response after 413,
     // proving the tunnel survived the oversized-frame rejection.
-    assert!(
-        !ok_resp.verb.starts_with("400"),
-        "expected non-400 after small frame, got: {}",
+    assert_eq!(
+        ok_resp.verb, "404",
+        "expected 404 after small frame, got: {}",
         ok_resp.verb
     );
 
@@ -198,11 +200,11 @@ fn lane_in_flight_tracking() {
     assert_eq!(lane.in_flight_count(), 2);
 
     // ACK seq 1 — should clear it from in-flight.
-    lane.ack(1);
+    lane.ack(1).unwrap();
     assert_eq!(lane.in_flight_count(), 1);
 
     // ACK seq 2 — clear remaining.
-    lane.ack(2);
+    lane.ack(2).unwrap();
     assert_eq!(lane.in_flight_count(), 0);
 }
 

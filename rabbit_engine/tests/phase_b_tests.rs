@@ -29,6 +29,18 @@ async fn auth_connect(
     (c, handle)
 }
 
+/// Helper: grant send credit on an application lane.
+async fn grant_credit(
+    tunnel: &mut rabbit_engine::transport::memory::MemoryTunnel,
+    lane: u16,
+    amount: u32,
+) {
+    let mut credit = Frame::new("CREDIT");
+    credit.set_header("Lane", lane.to_string());
+    credit.set_header("Credit", format!("+{}", amount));
+    tunnel.send_frame(&credit).await.unwrap();
+}
+
 // ── Two tunnels: subscriber receives event from publisher ──────
 
 #[tokio::test]
@@ -38,10 +50,11 @@ async fn cross_tunnel_pubsub_two_peers() {
     // Alice connects and subscribes to /q/chat.
     let (mut alice, h_alice) = auth_connect(&server, "alice").await;
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/chat".into()]);
-    sub.set_header("Lane", "A1");
+    sub.set_header("Lane", "1");
     alice.send_frame(&sub).await.unwrap();
     let resp = alice.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201"); // SUBSCRIBED
+    assert_eq!(resp.verb, "200"); // SUBSCRIBED
+    grant_credit(&mut alice, 1, 10).await;
 
     // Bob connects and publishes to /q/chat.
     let (mut bob, h_bob) = auth_connect(&server, "bob").await;
@@ -59,7 +72,9 @@ async fn cross_tunnel_pubsub_two_peers() {
         .unwrap();
     assert_eq!(event.verb, "EVENT");
     assert_eq!(event.body.as_deref(), Some("hello from bob"));
-    assert_eq!(event.header("Lane"), Some("A1")); // alice's lane
+    assert_eq!(event.header("Lane"), Some("1")); // alice's lane
+    assert_eq!(event.header("Seq"), Some("1"));
+    assert_eq!(event.header("Event-Seq"), Some("1"));
 
     // Clean up.
     alice.close().await.unwrap();
@@ -77,18 +92,20 @@ async fn cross_tunnel_pubsub_three_peers() {
     // Alice subscribes.
     let (mut alice, h_alice) = auth_connect(&server, "alice").await;
     let mut sub_a = Frame::with_args("SUBSCRIBE", vec!["/q/news".into()]);
-    sub_a.set_header("Lane", "A1");
+    sub_a.set_header("Lane", "1");
     alice.send_frame(&sub_a).await.unwrap();
     let r1 = alice.recv_frame().await.unwrap().unwrap();
-    assert_eq!(r1.verb, "201");
+    assert_eq!(r1.verb, "200");
+    grant_credit(&mut alice, 1, 10).await;
 
     // Carol subscribes.
     let (mut carol, h_carol) = auth_connect(&server, "carol").await;
     let mut sub_c = Frame::with_args("SUBSCRIBE", vec!["/q/news".into()]);
-    sub_c.set_header("Lane", "C1");
+    sub_c.set_header("Lane", "2");
     carol.send_frame(&sub_c).await.unwrap();
     let r2 = carol.recv_frame().await.unwrap().unwrap();
-    assert_eq!(r2.verb, "201");
+    assert_eq!(r2.verb, "200");
+    grant_credit(&mut carol, 2, 10).await;
 
     // Bob publishes.
     let (mut bob, h_bob) = auth_connect(&server, "bob").await;
@@ -106,7 +123,7 @@ async fn cross_tunnel_pubsub_three_peers() {
         .unwrap();
     assert_eq!(alice_event.verb, "EVENT");
     assert_eq!(alice_event.body.as_deref(), Some("breaking news!"));
-    assert_eq!(alice_event.header("Lane"), Some("A1"));
+    assert_eq!(alice_event.header("Lane"), Some("1"));
 
     let carol_event = tokio::time::timeout(Duration::from_secs(2), carol.recv_frame())
         .await
@@ -115,7 +132,7 @@ async fn cross_tunnel_pubsub_three_peers() {
         .unwrap();
     assert_eq!(carol_event.verb, "EVENT");
     assert_eq!(carol_event.body.as_deref(), Some("breaking news!"));
-    assert_eq!(carol_event.header("Lane"), Some("C1"));
+    assert_eq!(carol_event.header("Lane"), Some("2"));
 
     // Clean up.
     alice.close().await.unwrap();
@@ -136,10 +153,11 @@ async fn self_publish_receives_own_event() {
 
     // Subscribe then publish on the same tunnel.
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/echo".into()]);
-    sub.set_header("Lane", "L1");
+    sub.set_header("Lane", "1");
     alice.send_frame(&sub).await.unwrap();
     let resp = alice.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201");
+    assert_eq!(resp.verb, "200");
+    grant_credit(&mut alice, 1, 10).await;
 
     let mut pub_frame = Frame::with_args("PUBLISH", vec!["/q/echo".into()]);
     pub_frame.set_body("echo test");
@@ -169,10 +187,10 @@ async fn publish_after_subscriber_disconnects() {
     // Alice subscribes.
     let (mut alice, h_alice) = auth_connect(&server, "alice").await;
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/temp".into()]);
-    sub.set_header("Lane", "A1");
+    sub.set_header("Lane", "1");
     alice.send_frame(&sub).await.unwrap();
     let resp = alice.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201");
+    assert_eq!(resp.verb, "200");
 
     // Alice disconnects.
     alice.close().await.unwrap();
@@ -200,16 +218,20 @@ async fn cross_tunnel_independent_topics() {
     // Alice subscribes to /q/alpha.
     let (mut alice, h_alice) = auth_connect(&server, "alice").await;
     let mut sub_a = Frame::with_args("SUBSCRIBE", vec!["/q/alpha".into()]);
-    sub_a.set_header("Lane", "A1");
+    sub_a.set_header("Lane", "1");
     alice.send_frame(&sub_a).await.unwrap();
-    alice.recv_frame().await.unwrap().unwrap(); // 201
+    let r = alice.recv_frame().await.unwrap().unwrap();
+    assert_eq!(r.verb, "200");
+    grant_credit(&mut alice, 1, 10).await;
 
     // Carol subscribes to /q/beta.
     let (mut carol, h_carol) = auth_connect(&server, "carol").await;
     let mut sub_c = Frame::with_args("SUBSCRIBE", vec!["/q/beta".into()]);
-    sub_c.set_header("Lane", "C1");
+    sub_c.set_header("Lane", "2");
     carol.send_frame(&sub_c).await.unwrap();
-    carol.recv_frame().await.unwrap().unwrap(); // 201
+    let r = carol.recv_frame().await.unwrap().unwrap();
+    assert_eq!(r.verb, "200");
+    grant_credit(&mut carol, 2, 10).await;
 
     // Bob publishes only to /q/alpha.
     let (mut bob, h_bob) = auth_connect(&server, "bob").await;
@@ -252,9 +274,11 @@ async fn cross_tunnel_replay_for_late_subscriber() {
     // Alice subscribes to /q/log (creates the topic).
     let (mut alice, h_alice) = auth_connect(&server, "alice").await;
     let mut sub = Frame::with_args("SUBSCRIBE", vec!["/q/log".into()]);
-    sub.set_header("Lane", "A1");
+    sub.set_header("Lane", "1");
     alice.send_frame(&sub).await.unwrap();
-    alice.recv_frame().await.unwrap().unwrap(); // 201
+    let r = alice.recv_frame().await.unwrap().unwrap();
+    assert_eq!(r.verb, "200");
+    grant_credit(&mut alice, 1, 10).await;
 
     // Bob publishes 3 events.
     let (mut bob, h_bob) = auth_connect(&server, "bob").await;
@@ -275,23 +299,27 @@ async fn cross_tunnel_replay_for_late_subscriber() {
         assert_eq!(ev.verb, "EVENT");
     }
 
-    // Carol subscribes late with Since: 1 — should replay events 2 & 3.
+    // Carol subscribes late with Since: 1 — should replay events 2 & 3 once credit is granted.
     let (mut carol, h_carol) = auth_connect(&server, "carol").await;
     let mut sub_c = Frame::with_args("SUBSCRIBE", vec!["/q/log".into()]);
-    sub_c.set_header("Lane", "C1");
+    sub_c.set_header("Lane", "2");
     sub_c.set_header("Since", "1");
     carol.send_frame(&sub_c).await.unwrap();
     let resp = carol.recv_frame().await.unwrap().unwrap();
-    assert_eq!(resp.verb, "201");
+    assert_eq!(resp.verb, "200");
 
-    // Should get replayed events (same-tunnel extras).
+    // Grant credit on lane 2 to flush replayed events.
+    grant_credit(&mut carol, 2, 10).await;
+
+    // Should get replayed events (fresh lane Seq 1, 2; topic Event-Seq 2, 3).
     let r1 = tokio::time::timeout(Duration::from_secs(2), carol.recv_frame())
         .await
         .expect("carol timed out on replay 1")
         .unwrap()
         .unwrap();
     assert_eq!(r1.verb, "EVENT");
-    assert_eq!(r1.header("Seq"), Some("2"));
+    assert_eq!(r1.header("Seq"), Some("1"));
+    assert_eq!(r1.header("Event-Seq"), Some("2"));
 
     let r2 = tokio::time::timeout(Duration::from_secs(2), carol.recv_frame())
         .await
@@ -299,7 +327,8 @@ async fn cross_tunnel_replay_for_late_subscriber() {
         .unwrap()
         .unwrap();
     assert_eq!(r2.verb, "EVENT");
-    assert_eq!(r2.header("Seq"), Some("3"));
+    assert_eq!(r2.header("Seq"), Some("2"));
+    assert_eq!(r2.header("Event-Seq"), Some("3"));
 
     // Clean up.
     alice.close().await.unwrap();
