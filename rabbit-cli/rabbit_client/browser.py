@@ -1,19 +1,22 @@
-"""Interactive Rabbit browser.
+"""Interactive Rabbit browser (`RABBIT/1.0`, `SPECS.md` v0.3.0).
 
 Provides a Gopher-style menu navigation loop with a back-stack,
-search, event subscription, and content viewing.
+search, credit-paced event subscription, and content viewing.
 """
 
 from __future__ import annotations
 
-import sys
+import base64
 
 from .menu import MenuItem, parse_menu
 from .protocol import (
+    HDR_ENCODING,
+    HDR_EVENT_SEQ,
+    HDR_SEQ,
+    HDR_TIMESTAMP,
+    HDR_VIEW,
     STATUS_MOVED,
-    STATUS_NOT_FOUND,
     TYPE_BINARY,
-    TYPE_INFO,
     TYPE_MENU,
     TYPE_QUEUE,
     TYPE_SEARCH,
@@ -26,27 +29,32 @@ from .session import Session
 # -- Terminal colours (ANSI) ---------------------------------------------
 
 class _C:
-    RESET  = "\033[0m"
-    BOLD   = "\033[1m"
-    DIM    = "\033[2m"
-    CYAN   = "\033[36m"
-    GREEN  = "\033[32m"
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
     YELLOW = "\033[33m"
-    RED    = "\033[31m"
+    RED = "\033[31m"
     MAGENTA = "\033[35m"
-    BLUE   = "\033[34m"
+    BLUE = "\033[34m"
+
 
 def _header(text: str) -> str:
     return f"{_C.BOLD}{_C.CYAN}{text}{_C.RESET}"
 
+
 def _info(text: str) -> str:
     return f"{_C.DIM}{text}{_C.RESET}"
+
 
 def _err(text: str) -> str:
     return f"{_C.RED}{text}{_C.RESET}"
 
+
 def _ok(text: str) -> str:
     return f"{_C.GREEN}{text}{_C.RESET}"
+
 
 def _selector(text: str) -> str:
     return f"{_C.YELLOW}{text}{_C.RESET}"
@@ -86,19 +94,16 @@ class Browser:
             elif cmd == "?":
                 self._show_help()
             elif cmd.startswith("/"):
-                # Inline search
                 query = cmd[1:].strip()
                 if query:
                     self._do_search(self.current_selector, query)
             elif cmd == "r":
-                # Refresh
                 continue
             elif cmd == "ping":
                 self._do_ping()
             elif cmd == "info":
                 self._do_describe(self.current_selector)
             elif cmd.startswith("info "):
-                # Describe a specific item by number
                 self._describe_item(cmd.split(None, 1)[1])
             elif cmd.isdigit():
                 self._navigate_item(int(cmd))
@@ -111,7 +116,6 @@ class Browser:
         """Fetch and display the current menu."""
         resp = self.session.list(self.current_selector)
 
-        # Handle redirects
         if resp.status_code == STATUS_MOVED:
             loc = resp.get("Location")
             if loc:
@@ -120,14 +124,13 @@ class Browser:
                 return self._show_menu()
 
         if resp.is_error:
-            print(_err(f"  Error {resp.verb}: {resp.body.strip()}"))
+            print(_err(f"  Error {resp.verb} {resp.status_label}: {resp.body.strip()}"))
             if self.nav_stack:
                 self._go_back()
             return
 
         self.current_items = parse_menu(resp.body)
 
-        # Display
         print()
         loc_display = f"  {_selector(self.current_selector)}"
         if self.session.server_id:
@@ -154,7 +157,6 @@ class Browser:
 
     def _navigate_item(self, num: int) -> None:
         """Navigate to a numbered menu item."""
-        # Build list of navigable items
         navigable = [it for it in self.current_items if it.is_navigable]
 
         if num < 1 or num > len(navigable):
@@ -163,13 +165,11 @@ class Browser:
 
         item = navigable[num - 1]
 
-        # Check for remote item
         if item.is_remote:
             print(_info(f"  Remote item on burrow {item.burrow}"))
             print(_info(f"  Use: rabbit browse {item.burrow} --selector {item.selector}"))
             return
 
-        # Dispatch by type
         if item.type_code == TYPE_MENU:
             self.nav_stack.append(self.current_selector)
             self.current_selector = item.selector
@@ -180,11 +180,10 @@ class Browser:
         elif item.type_code == TYPE_QUEUE:
             self._stream_events(item)
         elif item.type_code == TYPE_BINARY:
-            print(_info("  (binary content — not displayed in terminal)"))
+            self._view_binary_summary(item)
         elif item.type_code == TYPE_UI:
-            self._view_text(item)  # Show raw UI declaration
+            self._view_text(item)
         else:
-            # Treat unknown as fetchable text
             self._view_text(item)
 
     def _go_back(self) -> None:
@@ -203,15 +202,13 @@ class Browser:
         resp = self.session.fetch(item.selector)
 
         if resp.is_error:
-            print(_err(f"  Error {resp.verb}: {resp.body.strip()}"))
+            print(_err(f"  Error {resp.verb} {resp.status_label}: {resp.body.strip()}"))
             return
 
-        # Display body with left margin
         for line in resp.body.rstrip().split("\n"):
             print(f"  {line.rstrip()}")
 
-        # Show metadata
-        view = resp.get("View")
+        view = resp.get(HDR_VIEW)
         if view:
             print(_info(f"\n  [{view}]"))
 
@@ -220,6 +217,20 @@ class Browser:
             input(_info("  ↩ Press Enter to return "))
         except (EOFError, KeyboardInterrupt):
             pass
+
+    def _view_binary_summary(self, item: MenuItem) -> None:
+        """Fetch a binary item and report its decoded byte size and media type."""
+        resp = self.session.fetch(item.selector)
+        if resp.is_error:
+            print(_err(f"  Error {resp.verb} {resp.status_label}: {resp.body.strip()}"))
+            return
+        view = resp.get(HDR_VIEW, "application/octet-stream")
+        enc = resp.get(HDR_ENCODING).lower()
+        if enc == "base64":
+            raw = base64.b64decode(resp.body)
+            print(_info(f"  Binary resource ({view}, {len(raw)} bytes, base64-encoded)"))
+        else:
+            print(_info(f"  Binary resource ({view}, {len(resp.body.encode('utf-8'))} bytes)"))
 
     def _prompt_search(self, item: MenuItem) -> None:
         """Prompt for a search query and display results."""
@@ -235,7 +246,6 @@ class Browser:
 
     def _do_search(self, selector: str, query: str) -> None:
         """Execute a search and display results as a navigable sub-menu."""
-        # Use /7/ path if selector doesn't look like a search endpoint
         if not selector.startswith("/7"):
             selector = "/7" + selector
 
@@ -250,7 +260,6 @@ class Browser:
             print(_info("  No results found."))
             return
 
-        # Display results as a temporary menu
         print(_header(f"\n  Search results for: {query!r}"))
         nav_num = 0
         for item in results:
@@ -260,7 +269,6 @@ class Browser:
                 nav_num += 1
                 print(item.display(number=nav_num))
 
-        # Allow navigating into a result
         try:
             choice = input(f"\n  {_C.BOLD}#{_C.RESET} ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -270,17 +278,15 @@ class Browser:
             navigable = [it for it in results if it.is_navigable]
             n = int(choice)
             if 1 <= n <= len(navigable):
-                item = navigable[n - 1]
-                if item.type_code == TYPE_MENU:
+                chosen = navigable[n - 1]
+                if chosen.type_code == TYPE_MENU:
                     self.nav_stack.append(self.current_selector)
-                    self.current_selector = item.selector
-                elif item.type_code == TYPE_TEXT:
-                    self._view_text(item)
+                    self.current_selector = chosen.selector
                 else:
-                    self._view_text(item)
+                    self._view_text(chosen)
 
     def _stream_events(self, item: MenuItem) -> None:
-        """Subscribe to an event stream and display events."""
+        """Subscribe to an event stream and display credit-paced events."""
         print(_header(f"\n  ⚡ Subscribing to {item.selector}"))
         print(_info("  (Ctrl-C to stop)\n"))
 
@@ -290,7 +296,7 @@ class Browser:
             print(_err(f"  Subscribe error: {resp.body.strip()}"))
             return
 
-        if resp.is_success or resp.status_code == "201":
+        if resp.is_success:
             print(_ok("  Subscribed. Waiting for events...\n"))
 
         try:
@@ -300,17 +306,11 @@ class Browser:
                     print(_info("  (connection closed)"))
                     break
                 if ev.is_event:
-                    seq = ev.get("Seq", "?")
-                    ts = ev.get("Timestamp", "")
+                    seq = ev.get(HDR_EVENT_SEQ) or ev.get(HDR_SEQ, "?")
+                    ts = ev.get(HDR_TIMESTAMP, "")
                     body = ev.body.rstrip()
                     ts_display = f"  {_C.DIM}{ts}{_C.RESET}" if ts else ""
                     print(f"  {_C.DIM}#{seq}{_C.RESET}{ts_display}  {body}")
-                elif ev.verb == "PING":
-                    # Auto-respond to keepalive
-                    pass
-                else:
-                    # Other frames (heartbeats, etc.)
-                    pass
         except KeyboardInterrupt:
             print(_info("\n  Unsubscribed."))
 
@@ -318,10 +318,10 @@ class Browser:
 
     def _do_ping(self) -> None:
         resp = self.session.ping()
-        if resp.is_success:
-            print(_ok("  PONG"))
+        if resp.is_pong:
+            print(_ok("  200 PONG"))
         else:
-            print(_err(f"  Ping failed: {resp.verb}"))
+            print(_err(f"  Ping failed: {resp.verb} {resp.status_label}"))
 
     def _do_describe(self, selector: str) -> None:
         """Describe a selector (metadata)."""
@@ -336,22 +336,25 @@ class Browser:
     def _describe_item(self, num_str: str) -> None:
         """Describe a specific menu item by number."""
         if not num_str.isdigit():
-            print(_err(f"  Usage: info <number>"))
+            print(_err("  Usage: info <number>"))
             return
         navigable = [it for it in self.current_items if it.is_navigable]
         n = int(num_str)
         if n < 1 or n > len(navigable):
             print(_err(f"  No item #{n}"))
             return
-        item = navigable[n - 1]
-        self._do_describe(item.selector)
+        self._do_describe(navigable[n - 1].selector)
 
     def _print_banner(self) -> None:
-        """Print welcome banner."""
+        """Print welcome banner with security posture summary."""
         print()
-        print(_header("  🐇  Rabbit Client"))
+        print(_header("  🐇  Rabbit Client (RABBIT/1.0)"))
         addr = f"{self.session.host}:{self.session.port}"
-        status = _ok("authenticated") if self.session.authenticated else _info("anonymous")
+        if self.session.authenticated:
+            pq_tag = "hybrid-PQ" if (self.session.pq_negotiated or self.session.tunnel.tls_is_pq) else "classical"
+            status = _ok(f"authenticated, channel-bound, {pq_tag}")
+        else:
+            status = _info("anonymous")
         print(f"  Connected to {_C.BOLD}{addr}{_C.RESET}  ({status})")
         if self.session.server_id and self.session.server_id != "anonymous":
             sid = self.session.server_id
