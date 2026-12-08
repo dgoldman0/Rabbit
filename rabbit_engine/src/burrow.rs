@@ -37,7 +37,7 @@ use crate::protocol::frame::{
     parse_credit_grant, Frame,
 };
 use crate::protocol::lane_manager::LaneManager;
-use crate::security::auth::{build_auth_proof, build_hello, Authenticator};
+use crate::security::auth::{perform_client_handshake, Authenticator, ClientHandshakeResult};
 use crate::security::identity::Identity;
 use crate::security::permissions::{Capability, CapabilityManager};
 use crate::security::trust::TrustCache;
@@ -754,9 +754,11 @@ impl Burrow {
     /// Perform the server-side handshake (HELLO / CHALLENGE / AUTH),
     /// TOFU verification, and capability grants.  Returns the peer ID.
     async fn run_handshake<T: Tunnel>(&self, tunnel: &mut T) -> Result<String, ProtocolError> {
+        let cb = tunnel.channel_binding().unwrap_or([0u8; 32]);
         let mut auth = Authenticator::new(
             Identity::from_bytes(self.identity.public_key_bytes(), self.identity.seed_bytes())?,
             self.require_auth,
+            cb,
         );
 
         let hello = match tunnel.recv_frame().await {
@@ -832,13 +834,26 @@ impl Burrow {
             debug!(peer_id = %peer_id, "handshake complete (fresh session)");
         }
 
-        // ── TOFU trust verification ────────────────────────────
+        // ── Dual-layer TOFU verification (§9.3) ────────────────
         if let Some(peer_pubkey) = auth.peer_pubkey() {
-            self.trust
+            if !tunnel.tls_is_pq() && !auth.pq_negotiated() {
+                warn!(
+                    peer_id = %peer_id,
+                    "authenticated session lacks post-quantum key exchange (classical-only per SPECS.md §9.5.6)"
+                );
+            }
+            let tls_fp = tunnel.peer_tls_cert_fingerprint().unwrap_or_default();
+            let trust_res = self
+                .trust
                 .lock()
-                .unwrap()
-                .verify_or_remember(&peer_id, &peer_pubkey)?;
-            debug!(peer_id = %peer_id, "TOFU verified");
+                .unwrap_or_else(|e| e.into_inner())
+                .verify_or_remember(&peer_id, &peer_pubkey, &tls_fp);
+            if let Err(err) = trust_res {
+                let err_frame: Frame = err.clone().into();
+                let _ = tunnel.send_frame(&err_frame).await;
+                return Err(err);
+            }
+            debug!(peer_id = %peer_id, "dual-layer TOFU verified");
         }
 
         // ── Default capability grants ──────────────────────────
@@ -860,51 +875,25 @@ impl Burrow {
 
     /// Run the client-side handshake on an outgoing tunnel.
     ///
-    /// Returns the server's burrow ID on success.
+    /// Returns the server's verified `Burrow-ID` on success.
     #[instrument(skip(self, tunnel), fields(burrow = %self.name))]
     pub async fn client_handshake<T: Tunnel>(
         &self,
         tunnel: &mut T,
     ) -> Result<String, ProtocolError> {
-        let hello = build_hello(&self.identity);
-        tunnel.send_frame(&hello).await?;
+        self.client_handshake_details(tunnel)
+            .await
+            .map(|r| r.server_id)
+    }
 
-        let response = tunnel
-            .recv_frame()
-            .await?
-            .ok_or_else(|| ProtocolError::BadHello("tunnel closed during handshake".into()))?;
-
-        if response.verb == "300" {
-            // Server requires auth — respond with proof.
-            let proof = build_auth_proof(&self.identity, &response)?;
-            tunnel.send_frame(&proof).await?;
-
-            let ok = tunnel
-                .recv_frame()
-                .await?
-                .ok_or_else(|| ProtocolError::BadHello("tunnel closed after AUTH".into()))?;
-            if !ok.verb.starts_with("200") {
-                return Err(ProtocolError::Forbidden(format!(
-                    "expected 200 HELLO, got {} {}",
-                    ok.verb,
-                    ok.args.join(" ")
-                )));
-            }
-            let server_id = ok.header("Burrow-ID").unwrap_or("unknown").to_string();
-            Ok(server_id)
-        } else if response.verb.starts_with("200") {
-            // Anonymous or no-auth — already authenticated.
-            let server_id = response
-                .header("Burrow-ID")
-                .unwrap_or("unknown")
-                .to_string();
-            Ok(server_id)
-        } else {
-            Err(ProtocolError::Forbidden(format!(
-                "unexpected handshake response: {}",
-                response.verb
-            )))
-        }
+    /// Run the client-side handshake on an outgoing tunnel and return full
+    /// security metadata (server ID, derived session token, PQ status).
+    #[instrument(skip(self, tunnel), fields(burrow = %self.name))]
+    pub async fn client_handshake_details<T: Tunnel>(
+        &self,
+        tunnel: &mut T,
+    ) -> Result<ClientHandshakeResult, ProtocolError> {
+        perform_client_handshake(&self.identity, tunnel, Some(&self.trust), true).await
     }
 }
 

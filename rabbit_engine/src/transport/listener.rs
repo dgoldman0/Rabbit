@@ -48,7 +48,10 @@ impl RabbitListener {
             .accept(tcp_stream)
             .await
             .map_err(|e| ProtocolError::InternalError(format!("TLS accept failed: {}", e)))?;
-        Ok(TlsTunnel::new(tls_stream, "unknown".to_string()))
+        Ok(TlsTunnel::from_server_stream(
+            tls_stream,
+            "unknown".to_string(),
+        ))
     }
 
     /// Return the local address the listener is bound to.

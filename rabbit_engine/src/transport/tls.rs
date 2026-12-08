@@ -8,12 +8,26 @@
 //! size, strict header syntax, and pre-allocation `Length` checks before
 //! allocating or reading body bytes.
 
+use rustls::NamedGroup;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
 use crate::protocol::error::ProtocolError;
 use crate::protocol::frame::{parse_header_lines, Frame};
+use crate::security::crypto::{cert_sha256_hex, CHANNEL_BINDING_LABEL};
 
 use super::tunnel::Tunnel;
+
+/// Return `true` if a negotiated TLS key exchange group provides post-quantum security.
+fn is_pq_kx_group(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+    )
+}
 
 /// Default maximum frame body size (1 MiB).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1_048_576;
@@ -30,6 +44,9 @@ pub struct TlsTunnel<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Un
     writer: WriteHalf<S>,
     peer_id: String,
     max_frame_bytes: usize,
+    channel_binding: Option<[u8; 32]>,
+    peer_tls_cert_fingerprint: Option<String>,
+    tls_pq: bool,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TlsTunnel<S> {
@@ -44,6 +61,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TlsTunnel<S
             writer: write_half,
             peer_id,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            channel_binding: None,
+            peer_tls_cert_fingerprint: None,
+            tls_pq: false,
         }
     }
 
@@ -53,9 +73,102 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> TlsTunnel<S
         self
     }
 
+    /// Builder method to attach an explicit channel binding value (for testing).
+    pub fn with_channel_binding(mut self, cb: [u8; 32]) -> Self {
+        self.channel_binding = Some(cb);
+        self
+    }
+
+    /// Builder method to attach a peer TLS certificate fingerprint (for testing).
+    pub fn with_peer_tls_cert_fingerprint(mut self, fp: impl Into<String>) -> Self {
+        self.peer_tls_cert_fingerprint = Some(fp.into());
+        self
+    }
+
     /// Update the peer ID (e.g., after the Rabbit handshake completes).
     pub fn set_peer_id(&mut self, id: String) {
         self.peer_id = id;
+    }
+
+    /// Whether the negotiated TLS session uses a post-quantum key exchange group.
+    pub fn tls_is_pq(&self) -> bool {
+        self.tls_pq
+    }
+}
+
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin>
+    TlsTunnel<tokio_rustls::client::TlsStream<IO>>
+{
+    /// Construct from a completed client TLS stream, extracting RFC 5705
+    /// channel binding, peer certificate SHA-256 fingerprint, and negotiated
+    /// PQ key-exchange status before splitting the stream.
+    pub fn from_client_stream(
+        stream: tokio_rustls::client::TlsStream<IO>,
+        peer_id: String,
+    ) -> Self {
+        let (channel_binding, peer_tls_cert_fingerprint, tls_pq) = {
+            let (_, conn) = stream.get_ref();
+            let cb = conn
+                .export_keying_material([0u8; 32], CHANNEL_BINDING_LABEL, None)
+                .ok();
+            let cert_fp = conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| cert_sha256_hex(c.as_ref()));
+            let pq = conn
+                .negotiated_key_exchange_group()
+                .is_some_and(|g| is_pq_kx_group(g.name()));
+            (cb, cert_fp, pq)
+        };
+
+        let (read_half, write_half) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(read_half),
+            writer: write_half,
+            peer_id,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            channel_binding,
+            peer_tls_cert_fingerprint,
+            tls_pq,
+        }
+    }
+}
+
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin>
+    TlsTunnel<tokio_rustls::server::TlsStream<IO>>
+{
+    /// Construct from a completed server TLS stream, extracting RFC 5705
+    /// channel binding, peer certificate SHA-256 fingerprint (when client auth
+    /// is used), and negotiated PQ key-exchange status before splitting.
+    pub fn from_server_stream(
+        stream: tokio_rustls::server::TlsStream<IO>,
+        peer_id: String,
+    ) -> Self {
+        let (channel_binding, peer_tls_cert_fingerprint, tls_pq) = {
+            let (_, conn) = stream.get_ref();
+            let cb = conn
+                .export_keying_material([0u8; 32], CHANNEL_BINDING_LABEL, None)
+                .ok();
+            let cert_fp = conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| cert_sha256_hex(c.as_ref()));
+            let pq = conn
+                .negotiated_key_exchange_group()
+                .is_some_and(|g| is_pq_kx_group(g.name()));
+            (cb, cert_fp, pq)
+        };
+
+        let (read_half, write_half) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(read_half),
+            writer: write_half,
+            peer_id,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            channel_binding,
+            peer_tls_cert_fingerprint,
+            tls_pq,
+        }
     }
 }
 
@@ -95,6 +208,18 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Tunnel for 
 
     fn set_max_frame_bytes(&mut self, limit: usize) {
         self.max_frame_bytes = limit;
+    }
+
+    fn channel_binding(&self) -> Option<[u8; 32]> {
+        self.channel_binding
+    }
+
+    fn peer_tls_cert_fingerprint(&self) -> Option<String> {
+        self.peer_tls_cert_fingerprint.clone()
+    }
+
+    fn tls_is_pq(&self) -> bool {
+        self.tls_pq
     }
 }
 

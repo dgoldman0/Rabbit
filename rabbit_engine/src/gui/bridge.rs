@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use crate::content::store::MenuItem;
 use crate::protocol::frame::Frame;
-use crate::security::auth::{build_auth_proof, build_hello};
+use crate::security::auth::perform_client_handshake;
 use crate::security::identity::Identity;
 use crate::transport::connector::{connect, make_client_config_insecure};
 use crate::transport::tls::TlsTunnel;
@@ -75,43 +75,15 @@ pub async fn open_connection(
     let client_config = make_client_config_insecure();
     let mut tunnel = connect(addr, client_config, "localhost").await?;
 
-    // Send HELLO.
-    let hello = build_hello(&identity);
-    tunnel.send_frame(&hello).await?;
+    let hs = perform_client_handshake(&identity, &mut tunnel, None, true).await?;
+    let server_id = hs.server_id;
 
-    let response = tunnel
-        .recv_frame()
-        .await?
-        .ok_or("tunnel closed during handshake")?;
-
-    let server_id = if response.verb == "300" {
-        // Challenge-response auth.
-        let proof = build_auth_proof(&identity, &response)?;
-        tunnel.send_frame(&proof).await?;
-
-        let ok = tunnel
-            .recv_frame()
-            .await?
-            .ok_or("tunnel closed after AUTH")?;
-        if !ok.verb.starts_with("200") {
-            return Err(format!("handshake failed: {} {}", ok.verb, ok.args.join(" ")).into());
-        }
-        ok.header("Burrow-ID").unwrap_or("unknown").to_string()
-    } else if response.verb.starts_with("200") {
-        response
-            .header("Burrow-ID")
-            .unwrap_or("unknown")
-            .to_string()
-    } else {
-        return Err(format!(
-            "unexpected handshake: {} {}",
-            response.verb,
-            response.args.join(" ")
-        )
-        .into());
-    };
-
-    debug!(remote_id = %server_id, "GUI handshake complete");
+    debug!(
+        remote_id = %server_id,
+        pq = hs.pq_negotiated,
+        tls_pq = hs.tls_is_pq,
+        "GUI handshake complete"
+    );
     Ok(BurrowConnection {
         tunnel,
         server_id,

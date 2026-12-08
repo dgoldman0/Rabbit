@@ -25,7 +25,7 @@ use super::tls::TlsTunnel;
 /// via the protocol-level Ed25519 handshake and TOFU cache, not via
 /// certificate chain validation.
 pub fn make_client_config_insecure() -> Arc<ClientConfig> {
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier))
         .with_no_client_auth();
@@ -58,7 +58,10 @@ pub async fn connect(
         ProtocolError::InternalError(format!("TLS handshake with {} failed: {}", addr, e))
     })?;
 
-    Ok(TlsTunnel::new(tls_stream, "unknown".to_string()))
+    Ok(TlsTunnel::from_client_stream(
+        tls_stream,
+        "unknown".to_string(),
+    ))
 }
 
 /// Connect to a Rabbit burrow with exponential backoff.

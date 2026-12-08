@@ -20,11 +20,31 @@ pub struct MemoryTunnel {
     tx: mpsc::Sender<String>,
     rx: mpsc::Receiver<String>,
     peer_id: String,
+    channel_binding: Option<[u8; 32]>,
+    peer_tls_cert_fingerprint: Option<String>,
 }
 
 impl MemoryTunnel {
     fn new(tx: mpsc::Sender<String>, rx: mpsc::Receiver<String>, peer_id: String) -> Self {
-        Self { tx, rx, peer_id }
+        Self {
+            tx,
+            rx,
+            peer_id,
+            channel_binding: None,
+            peer_tls_cert_fingerprint: None,
+        }
+    }
+
+    /// Attach a synthetic TLS channel binding value for testing.
+    pub fn with_channel_binding(mut self, cb: [u8; 32]) -> Self {
+        self.channel_binding = Some(cb);
+        self
+    }
+
+    /// Attach a synthetic peer TLS certificate fingerprint for testing.
+    pub fn with_peer_tls_cert_fingerprint(mut self, fp: impl Into<String>) -> Self {
+        self.peer_tls_cert_fingerprint = Some(fp.into());
+        self
     }
 }
 
@@ -55,6 +75,14 @@ impl Tunnel for MemoryTunnel {
         let (dead_tx, _) = mpsc::channel(1);
         self.tx = dead_tx;
         Ok(())
+    }
+
+    fn channel_binding(&self) -> Option<[u8; 32]> {
+        self.channel_binding
+    }
+
+    fn peer_tls_cert_fingerprint(&self) -> Option<String> {
+        self.peer_tls_cert_fingerprint.clone()
     }
 }
 

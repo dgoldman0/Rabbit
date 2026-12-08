@@ -38,4 +38,25 @@ pub trait Tunnel: Send {
     /// Configure the maximum inbound frame body size enforced before
     /// allocating body buffers on wire transports.
     fn set_max_frame_bytes(&mut self, _limit: usize) {}
+
+    /// TLS channel binding exporter value (`SPECS.md` §5.1.1).
+    ///
+    /// Computes the 32-byte RFC 5705 exporter with label
+    /// `"EXPORTER-rabbit-channel-binding"` and empty context.
+    /// Returns `None` for non-TLS tunnels.
+    fn channel_binding(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Lowercase hex SHA-256 fingerprint of the peer's DER-encoded TLS
+    /// certificate for dual-layer TOFU (`SPECS.md` §9.3).
+    fn peer_tls_cert_fingerprint(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the underlying TLS session negotiated a post-quantum key
+    /// exchange group (`SPECS.md` §9.2.2).
+    fn tls_is_pq(&self) -> bool {
+        false
+    }
 }

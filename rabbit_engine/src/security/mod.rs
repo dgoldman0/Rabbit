@@ -5,6 +5,7 @@
 //! time-limited capability grants.
 
 pub mod auth;
+pub mod crypto;
 pub mod identity;
 pub mod permissions;
 pub mod trust;

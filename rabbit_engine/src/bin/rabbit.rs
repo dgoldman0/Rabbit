@@ -20,7 +20,7 @@ use tracing::{debug, error, info};
 
 use rabbit_engine::content::store::MenuItem;
 use rabbit_engine::protocol::frame::Frame;
-use rabbit_engine::security::auth::{build_auth_proof, build_hello};
+use rabbit_engine::security::auth::perform_client_handshake;
 use rabbit_engine::security::identity::Identity;
 use rabbit_engine::transport::connector::{connect, make_client_config_insecure};
 use rabbit_engine::transport::tunnel::Tunnel;
@@ -122,43 +122,15 @@ async fn open_tunnel(
     let client_config = make_client_config_insecure();
     let mut tunnel = connect(addr, client_config, "localhost").await?;
 
-    // Run the client-side handshake.
-    let hello = build_hello(&identity);
-    tunnel.send_frame(&hello).await?;
+    let hs = perform_client_handshake(&identity, &mut tunnel, None, true).await?;
+    let server_id = hs.server_id;
 
-    let response = tunnel
-        .recv_frame()
-        .await?
-        .ok_or("tunnel closed during handshake")?;
-
-    let server_id = if response.verb == "300" {
-        // Server requires auth — send proof.
-        let proof = build_auth_proof(&identity, &response)?;
-        tunnel.send_frame(&proof).await?;
-
-        let ok = tunnel
-            .recv_frame()
-            .await?
-            .ok_or("tunnel closed after AUTH")?;
-        if !ok.verb.starts_with("200") {
-            return Err(format!("handshake failed: {} {}", ok.verb, ok.args.join(" ")).into());
-        }
-        ok.header("Burrow-ID").unwrap_or("unknown").to_string()
-    } else if response.verb.starts_with("200") {
-        response
-            .header("Burrow-ID")
-            .unwrap_or("unknown")
-            .to_string()
-    } else {
-        return Err(format!(
-            "unexpected response: {} {}",
-            response.verb,
-            response.args.join(" ")
-        )
-        .into());
-    };
-
-    debug!(remote_id = %server_id, "handshake complete");
+    debug!(
+        remote_id = %server_id,
+        pq = hs.pq_negotiated,
+        tls_pq = hs.tls_is_pq,
+        "handshake complete"
+    );
     Ok((tunnel, server_id, identity))
 }
 

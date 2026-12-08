@@ -45,7 +45,7 @@ pub fn make_server_config(cert_pair: &CertPair) -> Result<Arc<ServerConfig>, Pro
         .map_err(|e| ProtocolError::InternalError(format!("parse key PEM: {}", e)))?
         .ok_or_else(|| ProtocolError::InternalError("no private key found in PEM".into()))?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| ProtocolError::InternalError(format!("server config: {}", e)))?;
